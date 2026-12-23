@@ -19,3 +19,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local demo & test cache
+image_map.json
+.phpunit.result.cache
+examples/.user.ini

@@ -10,8 +10,8 @@ namespace Open\GoogleDrive;
 use Google\Client;
 use Google\Service\Drive;
 use Google\Service\Exception as GoogleServiceException;
-use GuzzleHttp\Client as HttpClient;
-use GuzzleHttp\Psr7\Request;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamInterface;
 use Exception;
 
 class GoogleDriveService
@@ -105,9 +105,13 @@ class GoogleDriveService
     {
         $dir = dirname($this->tokenPath);
         if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+            if (!mkdir($dir, 0755, true) && !is_dir($dir)) {
+                throw new Exception("Unable to create token directory: {$dir}");
+            }
         }
-        file_put_contents($this->tokenPath, json_encode($token));
+        if (file_put_contents($this->tokenPath, json_encode($token)) === false) {
+            throw new Exception("Failed to write token file: {$this->tokenPath}. Check directory permissions.");
+        }
     }
 
     /**
@@ -371,8 +375,55 @@ class GoogleDriveService
     }
 
     /**
+     * Fetch file metadata from Google Drive.
+     *
+     * @param string $fileId The ID of the file
+     * @return Drive\DriveFile
+     * @throws Exception
+     */
+    public function getFileMetadata(string $fileId): Drive\DriveFile
+    {
+        return $this->callWithRetry(function () use ($fileId) {
+            return $this->getService()->files->get($fileId, [
+                'fields' => 'id, name, mimeType, size, md5Checksum',
+                'supportsAllDrives' => true,
+            ]);
+        });
+    }
+
+    /**
+     * Fetch raw file content response from Google Drive using alt=media.
+     * Works for both public and private files without exposing Drive URLs.
+     *
+     * @param string $fileId The ID of the file
+     * @return ResponseInterface
+     * @throws Exception
+     */
+    public function getFileContent(string $fileId): ResponseInterface
+    {
+        return $this->callWithRetry(function () use ($fileId) {
+            return $this->getService()->files->get($fileId, [
+                'alt' => 'media',
+                'supportsAllDrives' => true,
+            ]);
+        });
+    }
+
+    /**
+     * Get a PSR-7 readable stream for the file content.
+     *
+     * @param string $fileId The ID of the file
+     * @return StreamInterface
+     * @throws Exception
+     */
+    public function getFileStream(string $fileId): StreamInterface
+    {
+        return $this->getFileContent($fileId)->getBody();
+    }
+
+    /**
      * Download a file from Google Drive to a local path.
-     * Streams the file content using the file's webContentLink.
+     * Streams the file content reliably using alt=media.
      *
      * @param string $fileId   The ID of the file to download
      * @param string $destPath Local path where the file will be saved
@@ -381,27 +432,78 @@ class GoogleDriveService
      */
     public function downloadFile(string $fileId, string $destPath): void
     {
-        $this->callWithRetry(function () use ($fileId, $destPath) {
-            $service = $this->getService();
+        $response = $this->getFileContent($fileId);
 
-            $file = $service->files->get($fileId, [
-                'fields' => 'webContentLink, name, mimeType, size',
-                'supportsAllDrives' => true,
-            ]);
+        if ($response->getStatusCode() >= 400) {
+            throw new Exception("Download failed with HTTP {$response->getStatusCode()} for file ID: {$fileId}");
+        }
 
-            $downloadUrl = $file->getWebContentLink();
-            if (!$downloadUrl) {
-                throw new Exception("No download link available for file ID: {$fileId}");
+        $stream = $response->getBody();
+        $handle = fopen($destPath, 'wb');
+        if ($handle === false) {
+            throw new Exception("Unable to open destination path for writing: {$destPath}");
+        }
+
+        try {
+            while (!$stream->eof()) {
+                fwrite($handle, $stream->read(8192));
             }
+        } finally {
+            fclose($handle);
+        }
+    }
 
-            $request = $service->getClient()->createAuthorizedHttpRequest(new Request('GET', $downloadUrl));
-            $httpClient = new HttpClient();
-            $response = $httpClient->send($request, ['sink' => $destPath]);
-
-            if ($response->getStatusCode() >= 400) {
-                throw new Exception("Download failed with HTTP {$response->getStatusCode()} for file ID: {$fileId}");
+    /**
+     * Stream a Google Drive file directly to the HTTP client (browser).
+     * Works for both public and private files without exposing Drive URLs.
+     *
+     * @param string $fileId           Google Drive file ID
+     * @param bool   $download         True for attachment download, false for inline display
+     * @param bool   $blockDirectVisit Return 0 bytes if not requested as an <img> (Sec-Fetch-Dest)
+     * @return void
+     * @throws Exception
+     */
+    public function serveFile(string $fileId, bool $download = false, bool $blockDirectVisit = false): void
+    {
+        if ($blockDirectVisit && ($_SERVER['HTTP_SEC_FETCH_DEST'] ?? '') !== 'image') {
+            if (!headers_sent()) {
+                header('Content-Type: application/octet-stream');
+                header('Content-Length: 0');
             }
-            });
+            return;
+        }
+
+        $meta = $this->getFileMetadata($fileId);
+        $etag = $meta->getMd5Checksum() ? '"' . $meta->getMd5Checksum() . '"' : null;
+
+        if ($etag && isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim($_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
+            if (!headers_sent()) {
+                http_response_code(304);
+            }
+            return;
+        }
+
+        $stream = $this->getFileStream($fileId);
+        $mimeType = $meta->getMimeType() ?: 'application/octet-stream';
+        $fileName = $meta->getName() ?: ($fileId . '.bin');
+        $disposition = $download ? 'attachment' : 'inline';
+
+        if (!headers_sent()) {
+            header('Content-Type: ' . $mimeType);
+            if ($meta->getSize()) {
+                header('Content-Length: ' . $meta->getSize());
+            }
+            if ($etag) {
+                header('ETag: ' . $etag);
+            }
+            header('Cache-Control: public, max-age=86400');
+            header('Content-Disposition: ' . $disposition . '; filename="' . addslashes(basename($fileName)) . '"');
+        }
+
+        while (!$stream->eof()) {
+            echo $stream->read(8192);
+            flush();
+        }
     }
 
     private function callWithRetry(callable $callback)

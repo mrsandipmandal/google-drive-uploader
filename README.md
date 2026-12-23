@@ -12,7 +12,8 @@ A simple, robust PHP library for uploading files to Google Drive. It handles cre
 - 📂 **Auto-create folders**: Automatically creates folders, including nested paths such as `Uploads/Photos`.
 - 🔄 **Self-Healing Auth**: Automatically catches 401 errors, refreshes tokens using your refresh token, and retries the upload.
 - 🌍 **Public Links**: Option to automatically make uploaded files public and get a web-viewable link.
-- ⬇️ **Download files**: Download Drive files directly to a local path.
+- 🖼️ **Clean-URL Image Proxy & Streaming**: Stream private or public Drive files via `alt=media` (`getFileStream()`, `getFileContent()`, `getFileMetadata()`) so you can serve images on your own domain (e.g., `https://example.com/image/543255100246635.jpg`) without exposing `drive.google.com` links or storing files on disk.
+- ⬇️ **Download files**: Reliably stream Drive files directly to a local path via `alt=media`.
 - 📦 **PSR-4 Compliant**: Namespace `Open\GoogleDrive`, ready for any Composer project.
 
 ## Installation
@@ -149,7 +150,26 @@ try {
 }
 ```
 
-`downloadFile` requires Google Drive to provide a download link for the file.
+`downloadFile` streams the file directly using Google Drive's `alt=media` endpoint, working for both public and private files.
+
+### 8. Streaming & Serving Clean-URL Images (Proxy)
+
+If you want to display or download Google Drive images from your own domain (e.g. `<img src="https://example.com/image.php/543255100246635.jpg">` or a framework route `/image/{id}.jpg`) without exposing `drive.google.com` links, without `.htaccess`, and without storing files on your server's disk, call `serveFile()`:
+
+```php
+// Works in any PHP file (via PATH_INFO) or Laravel/framework route:
+$drive->serveFile($fileId);
+
+// Force browser download (Content-Disposition: attachment):
+$drive->serveFile($fileId, true);
+
+// Optional: return 0 bytes when opened directly in a browser tab (Sec-Fetch-Dest !== 'image'):
+$drive->serveFile($fileId, false, true);
+```
+
+See the ready-to-use examples in `examples/`:
+- [`examples/simple_upload.php`](examples/simple_upload.php) — All-in-one browser demo (OAuth2 connect/disconnect, 1 MB chunked upload, `PATH_INFO` masked URLs via `serveFile()`, `?download=1`, embed/preview/thumbnail links, rename, make public, and delete — works on any server without `.htaccess`).
+- [`examples/upload_and_mask.php`](examples/upload_and_mask.php) — CLI example for private upload + masked URL generation.
 
 ## Laravel Integration
 
