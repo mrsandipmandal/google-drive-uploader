@@ -90,6 +90,7 @@ jobs:
     name: Publish to PyPI (Trusted Publisher)
     needs: publish
     runs-on: ubuntu-latest
+    environment: pypi
     permissions:
       id-token: write
     steps:
