@@ -124,7 +124,7 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - name: Build & Publish npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.GOOGLE_DRIVE_UPLOADER }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN not set; skipping npm publish."
