@@ -110,6 +110,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/python/dist/
+          skip-existing: true
 
   publish-npm:
     name: Publish to npm
@@ -125,10 +126,10 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - name: Build & Publish npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.GOOGLE_DRIVE_UPLOADER }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN / GOOGLE_DRIVE_UPLOADER secret not set; skipping."
+            echo "NPM_TOKEN not set; skipping."
             exit 0
           fi
           cd packages/node
