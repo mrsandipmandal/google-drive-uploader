@@ -111,9 +111,12 @@ jobs:
           packages-dir: packages/python/dist/
 
   publish-npm:
-    name: Publish to npm (if NPM_TOKEN is set)
+    name: Publish to npm (Trusted Publisher / OIDC)
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,11 +129,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.GOOGLE_DRIVE_UPLOADER }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN not set; skipping npm publish."
-            exit 0
-          fi
+          npm install -g npm@latest
           cd packages/node
           npm install
           npm run build
-          npm publish --access public
+          npm publish --provenance --access public
