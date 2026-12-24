@@ -87,9 +87,11 @@ jobs:
           generate_release_notes: true
 
   publish-pypi:
-    name: Publish to PyPI (if PYPI_API_TOKEN is set)
+    name: Publish to PyPI (Trusted Publisher)
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,20 +99,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build & Publish PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+      - name: Build Python package
         run: |
-          if [ -z "$TWINE_PASSWORD" ]; then
-            echo "PYPI_API_TOKEN not set; skipping PyPI publish."
-            exit 0
-          fi
           cd packages/python
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
-          twine upload dist/*
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/python/dist/
 
   publish-npm:
     name: Publish to npm (if NPM_TOKEN is set)
