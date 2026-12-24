@@ -62,12 +62,56 @@ if (!file_exists($credentialsPath)) {
 $drive = null;
 if (!$error) {
     try {
-        $drive = new GoogleDriveService($credentialsPath, $tokenPath);
+        $signingSecret = getenv('GDRIVE_SIGNING_SECRET') ?: hash('sha256', (string) file_get_contents($credentialsPath));
+        $drive = new GoogleDriveService($credentialsPath, $tokenPath, $signingSecret);
+        $allowedDomains = [$host, 'localhost', '127.0.0.1'];
+        $expiryMinutes = max(1, (int) ($_GET['exp'] ?? 10));
 
-        // Serve masked image via PATH_INFO (e.g. simple_upload.php/image/543255100246635.jpg)
-        // Works on any server (Apache, Nginx, Caddy, PHP built-in) without .htaccess or image_proxy.php
+        // Serve masked media via PATH_INFO with Hotlink Protection + Minute-Based Expiry
         if (preg_match('#^/image/([a-zA-Z0-9_-]+)\.[a-zA-Z0-9]+$#', $pathInfo, $matches)) {
             $publicId = $matches[1];
+            if (!$drive->verifyRequestAccess($publicId, $allowedDomains)) {
+                http_response_code(403);
+                header('Content-Type: text/html; charset=utf-8');
+                echo <<<'HTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>403 Forbidden — Protected Media</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at top,#1e293b,#0f172a 70%);color:#e2e8f0;padding:24px}
+  .card{max-width:480px;width:100%;background:rgba(15,23,42,.85);border:1px solid rgba(148,163,184,.2);border-radius:16px;padding:36px 32px;text-align:center;box-shadow:0 25px 50px -12px rgba(0,0,0,.6);backdrop-filter:blur(12px)}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:999px;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.35);color:#fca5a5;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;margin-bottom:18px}
+  h1{font-size:56px;font-weight:800;line-height:1;background:linear-gradient(135deg,#f87171,#fb923c);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:10px}
+  h2{font-size:20px;font-weight:600;color:#f8fafc;margin-bottom:12px}
+  p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
+  .btn{display:inline-block;padding:10px 20px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:14px;font-weight:500}
+  .btn:hover{background:#1d4ed8}
+  .sig{margin-top:28px;padding-top:18px;border-top:1px solid rgba(148,163,184,.15);font-size:12px;color:#64748b}
+  .sig strong{color:#cbd5e1;font-weight:600}
+  .sig a{color:#60a5fa;text-decoration:none}
+  .sig a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">&#128274; Hotlink &amp; Signature Protection</div>
+    <h1>403</h1>
+    <h2>Access Forbidden</h2>
+    <p>This media link has expired, has an invalid signature, or cannot be embedded from an unauthorized domain.</p>
+    <a class="btn" href="javascript:history.back()">Go Back</a>
+    <div class="sig">
+      Protected by <a href="https://github.com/mrsandipmandal/google-drive-uploader" target="_blank" rel="noopener"><strong>Google Drive Uploader</strong></a>
+    </div>
+  </div>
+</body>
+</html>
+HTML;
+                exit;
+            }
             $map = loadMap($mapPath);
             if (!isset($map[$publicId])) {
                 http_response_code(404);
@@ -75,7 +119,11 @@ if (!$error) {
             }
             $entry = $map[$publicId];
             $fid = is_array($entry) ? ($entry['file_id'] ?? '') : $entry;
-            $drive->serveFile($fid, !empty($_GET['download']));
+            if (!empty($_GET['thumb'])) {
+                $drive->serveThumbnail($fid, 400);
+            } else {
+                $drive->serveFile($fid, !empty($_GET['download']));
+            }
             exit;
         }
 
@@ -144,13 +192,23 @@ if (!$error) {
 
             try {
                 $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION) ?: 'jpg');
-                $file = $drive->uploadFile($tmpFile, $folder, $makePublic, $origName);
+                $uploadPath = $tmpFile . '.' . $ext;
+                rename($tmpFile, $uploadPath);
+                $tmpFile = $uploadPath;
+                $convertedPath = GoogleDriveService::ensureWebCompatibleVideo($tmpFile);
+                if ($convertedPath !== $tmpFile) {
+                    $ext = 'webm';
+                    $origName = pathinfo($origName, PATHINFO_FILENAME) . '.webm';
+                }
+                $file = $drive->uploadFile($convertedPath, $folder, $makePublic, $origName);
 
                 $publicId = (string) random_int(100000000000000, 999999999999999);
                 $map = loadMap($mapPath);
                 $map[$publicId] = [
                     'file_id' => $file->getId(),
                     'public' => $makePublic,
+                    'mime' => $file->getMimeType() ?: 'application/octet-stream',
+                    'ext' => $ext,
                 ];
                 saveMap($mapPath, $map);
 
@@ -166,6 +224,9 @@ if (!$error) {
                     'thumbnail_link' => $drive->getThumbnailLink($file->getId(), 300),
                 ]);
             } finally {
+                if (isset($convertedPath) && $convertedPath !== $tmpFile && file_exists($convertedPath)) {
+                    unlink($convertedPath);
+                }
                 if (file_exists($tmpFile)) {
                     unlink($tmpFile);
                 }
@@ -206,13 +267,24 @@ if (!$error) {
             $fileId = trim($_POST['file_id'] ?? '');
             $publicId = trim($_POST['public_id'] ?? '');
             if ($fileId !== '') {
-                $drive->deleteFile($fileId);
+                $alreadyGone = false;
+                try {
+                    $drive->deleteFile($fileId);
+                } catch (Exception $e) {
+                    if ($e->getCode() == 404 || strpos($e->getMessage(), 'notFound') !== false || strpos($e->getMessage(), 'File not found') !== false) {
+                        $alreadyGone = true;
+                    } else {
+                        throw $e;
+                    }
+                }
                 $map = loadMap($mapPath);
                 if ($publicId !== '' && isset($map[$publicId])) {
                     unset($map[$publicId]);
                     saveMap($mapPath, $map);
                 }
-                $success = "Deleted file {$fileId} from Google Drive.";
+                $success = $alreadyGone
+                    ? "File {$fileId} was already missing on Google Drive; removed from local list."
+                    : "Deleted file {$fileId} from Google Drive.";
             }
         }
     } catch (Exception $e) {
@@ -356,7 +428,14 @@ $savedImages = loadMap($mapPath);
     </div>
 
     <div class="card">
-        <h3>3. Uploaded Files — Clean URL, Download, Links, Rename, Make Public &amp; Delete</h3>
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+            <h3 style="margin:0;">3. Uploaded Files — Hotlink Protected (Expires in <?= (int) ($expiryMinutes ?? 10) ?> min)</h3>
+            <form method="get" class="row" style="margin:0;">
+                <label style="font-size:13px;">Expiry (min):</label>
+                <input type="number" name="exp" min="1" max="1440" value="<?= (int) ($expiryMinutes ?? 10) ?>" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px;">
+                <button class="btn btn-secondary" type="submit">Apply</button>
+            </form>
+        </div>
         <?php if (empty($savedImages)): ?>
             <p style="font-size:13px;color:#6b7280;">No masked files uploaded yet.</p>
         <?php else: ?>
@@ -364,16 +443,22 @@ $savedImages = loadMap($mapPath);
                 <?php
                     $fid = is_array($entry) ? ($entry['file_id'] ?? '') : $entry;
                     $isPublic = is_array($entry) ? !empty($entry['public']) : false;
-                    $maskedUrl = "{$scheme}://{$host}{$scriptName}/image/{$pid}.jpg";
-                    $dlUrl = "{$maskedUrl}?download=1";
+                    $mime = is_array($entry) ? ($entry['mime'] ?? 'image/jpeg') : 'image/jpeg';
+                    $ext = is_array($entry) ? ($entry['ext'] ?? 'jpg') : 'jpg';
+                    $rawUrl = "{$scheme}://{$host}{$scriptName}/image/{$pid}.{$ext}";
+                    $maskedUrl = $drive->createSignedUrl($rawUrl, (string) $pid, $expiryMinutes ?? 10);
+                    $thumbUrl = $drive->createSignedUrl("{$rawUrl}?thumb=1", (string) $pid, $expiryMinutes ?? 10);
+                    $dlUrl = $drive->createSignedUrl("{$rawUrl}?download=1", (string) $pid, $expiryMinutes ?? 10);
                 ?>
                 <div class="item">
                     <div>
                         <strong>Masked URL:</strong> <a href="<?= htmlspecialchars($maskedUrl) ?>" target="_blank"><?= htmlspecialchars($maskedUrl) ?></a>
                         &nbsp;|&nbsp; <a href="<?= htmlspecialchars($dlUrl) ?>">Download (?download=1)</a>
+                        &nbsp;|&nbsp; <a href="<?= htmlspecialchars($thumbUrl) ?>" target="_blank">Thumbnail (?thumb=1)</a>
                     </div>
                     <div style="margin-top:4px;font-size:12px;color:#4b5563;">
                         Drive ID: <code><?= htmlspecialchars($fid) ?></code>
+                        &nbsp;|&nbsp; Type: <code><?= htmlspecialchars($mime) ?></code>
                         &nbsp;|&nbsp; Status: <strong><?= $isPublic ? 'Public on Drive' : 'Private on Drive' ?></strong>
                         <?php if ($isPublic): ?>
                             &nbsp;|&nbsp; <a href="<?= htmlspecialchars($drive->getEmbedLink($fid)) ?>" target="_blank">Embed Link</a>
@@ -383,7 +468,25 @@ $savedImages = loadMap($mapPath);
                             &nbsp;|&nbsp; <em>(Click "Make Public" to enable Google Drive links)</em>
                         <?php endif; ?>
                     </div>
-                    <img class="preview" src="<?= htmlspecialchars($maskedUrl) ?>" alt="Masked Image">
+                    <?php if (strpos($mime, 'video/') === 0): ?>
+                        <div style="margin-top:8px;">
+                            <video controls preload="metadata" poster="<?= htmlspecialchars($thumbUrl) ?>" src="<?= htmlspecialchars($maskedUrl) ?>" style="max-width:420px;max-height:480px;border-radius:8px;margin-top:8px;background:#000;"></video>
+                        </div>
+                    <?php elseif (strpos($mime, 'audio/') === 0): ?>
+                        <audio controls preload="metadata" style="margin-top:8px;width:320px;">
+                            <source src="<?= htmlspecialchars($maskedUrl) ?>" type="<?= htmlspecialchars($mime) ?>">
+                        </audio>
+                    <?php elseif ($mime === 'application/pdf'): ?>
+                        <div style="margin-top:8px;">
+                            <img class="preview" src="<?= htmlspecialchars($thumbUrl) ?>" alt="PDF Thumbnail" onerror="this.style.display='none'">
+                            <button class="btn" type="button" style="margin-top:6px;" onclick="const f=document.getElementById('pdf-<?= htmlspecialchars($pid) ?>');f.style.display=f.style.display==='none'?'block':'none';">Toggle PDF Viewer</button>
+                            <iframe id="pdf-<?= htmlspecialchars($pid) ?>" src="<?= htmlspecialchars($maskedUrl) ?>" style="display:none;width:100%;height:420px;border:1px solid #e5e7eb;border-radius:8px;margin-top:8px;"></iframe>
+                        </div>
+                    <?php elseif (strpos($mime, 'image/') === 0): ?>
+                        <img class="preview" src="<?= htmlspecialchars($maskedUrl) ?>" alt="Masked Image">
+                    <?php else: ?>
+                        <p style="font-size:13px;color:#4b5563;margin-top:8px;">File ready for download: <a href="<?= htmlspecialchars($dlUrl) ?>">Download</a></p>
+                    <?php endif; ?>
                     <div class="row">
                         <form method="post" class="row" style="margin:0;">
                             <input type="hidden" name="action" value="rename">

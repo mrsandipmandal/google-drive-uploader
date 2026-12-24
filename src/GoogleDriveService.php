@@ -8,6 +8,7 @@
 namespace Open\GoogleDrive;
 
 use Google\Client;
+use Google\Http\MediaFileUpload;
 use Google\Service\Drive;
 use Google\Service\Exception as GoogleServiceException;
 use Psr\Http\Message\ResponseInterface;
@@ -20,15 +21,18 @@ class GoogleDriveService
     private $service;
     private $tokenPath;
     private $credentialsPath;
+    private $signingSecret;
 
     /**
-     * @param string $credentialsPath Path to credentials.json
-     * @param string $tokenPath Path to token.json
+     * @param string      $credentialsPath Path to credentials.json
+     * @param string      $tokenPath       Path to token.json
+     * @param string|null $signingSecret   Optional HMAC signing secret (defaults to GDRIVE_SIGNING_SECRET env)
      */
-    public function __construct(string $credentialsPath, string $tokenPath)
+    public function __construct(string $credentialsPath, string $tokenPath, ?string $signingSecret = null)
     {
         $this->credentialsPath = $credentialsPath;
         $this->tokenPath = $tokenPath;
+        $this->signingSecret = $signingSecret ?? (getenv('GDRIVE_SIGNING_SECRET') ?: '');
 
         $this->client = new Client();
         $this->client->setAuthConfig($credentialsPath);
@@ -148,16 +152,51 @@ class GoogleDriveService
                 'parents' => [$folderId]
             ]);
 
-            $content = file_get_contents($filePath);
-            $mimeType = mime_content_type($filePath);
+            $mimeType = mime_content_type($filePath) ?: 'application/octet-stream';
+            $fileSize = filesize($filePath);
 
-            $file = $service->files->create($fileMetadata, [
-                'data' => $content,
-                'mimeType' => $mimeType,
-                'uploadType' => 'multipart',
-                'supportsAllDrives' => true,
-                'fields' => 'id, name, mimeType, parents, webViewLink, webContentLink, thumbnailLink'
-            ]);
+            if ($fileSize !== false && $fileSize > 5 * 1024 * 1024) {
+                $chunkSizeBytes = 2 * 1024 * 1024;
+                $client = $service->getClient();
+                $client->setDefer(true);
+                try {
+                    $request = $service->files->create($fileMetadata, [
+                        'supportsAllDrives' => true,
+                        'fields' => 'id, name, mimeType, size, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
+                    ]);
+                    $media = new MediaFileUpload($client, $request, $mimeType, null, true, $chunkSizeBytes);
+                    $media->setFileSize($fileSize);
+
+                    $status = false;
+                    $handle = fopen($filePath, 'rb');
+                    if ($handle === false) {
+                        throw new Exception("Unable to open file for upload: {$filePath}");
+                    }
+                    try {
+                        while (!$status && !feof($handle)) {
+                            $chunk = fread($handle, $chunkSizeBytes);
+                            if ($chunk === false) {
+                                break;
+                            }
+                            $status = $media->nextChunk($chunk);
+                        }
+                    } finally {
+                        fclose($handle);
+                    }
+                    $file = $status;
+                } finally {
+                    $client->setDefer(false);
+                }
+            } else {
+                $content = file_get_contents($filePath);
+                $file = $service->files->create($fileMetadata, [
+                    'data' => $content,
+                    'mimeType' => $mimeType,
+                    'uploadType' => 'multipart',
+                    'supportsAllDrives' => true,
+                    'fields' => 'id, name, mimeType, size, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
+                ]);
+            }
 
             if ($makePublic) {
                 $this->setPublicPermissions($file->getId());
@@ -385,7 +424,7 @@ class GoogleDriveService
     {
         return $this->callWithRetry(function () use ($fileId) {
             return $this->getService()->files->get($fileId, [
-                'fields' => 'id, name, mimeType, size, md5Checksum',
+                'fields' => 'id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, imageMediaMetadata',
                 'supportsAllDrives' => true,
             ]);
         });
@@ -393,15 +432,26 @@ class GoogleDriveService
 
     /**
      * Fetch raw file content response from Google Drive using alt=media.
-     * Works for both public and private files without exposing Drive URLs.
+     * Supports optional HTTP Range header for video/audio 206 Partial Content streaming.
      *
-     * @param string $fileId The ID of the file
+     * @param string      $fileId      The ID of the file
+     * @param string|null $rangeHeader Optional HTTP Range header (e.g. "bytes=0-1048575")
      * @return ResponseInterface
      * @throws Exception
      */
-    public function getFileContent(string $fileId): ResponseInterface
+    public function getFileContent(string $fileId, ?string $rangeHeader = null): ResponseInterface
     {
-        return $this->callWithRetry(function () use ($fileId) {
+        return $this->callWithRetry(function () use ($fileId, $rangeHeader) {
+            if ($rangeHeader !== null && $rangeHeader !== '') {
+                $http = $this->getService()->getClient()->authorize();
+                $url = 'https://www.googleapis.com/drive/v3/files/' . rawurlencode($fileId) . '?alt=media&supportsAllDrives=true';
+                return $http->request('GET', $url, [
+                    'headers' => ['Range' => $rangeHeader],
+                    'stream' => true,
+                    'http_errors' => false,
+                ]);
+            }
+
             return $this->getService()->files->get($fileId, [
                 'alt' => 'media',
                 'supportsAllDrives' => true,
@@ -412,13 +462,14 @@ class GoogleDriveService
     /**
      * Get a PSR-7 readable stream for the file content.
      *
-     * @param string $fileId The ID of the file
+     * @param string      $fileId      The ID of the file
+     * @param string|null $rangeHeader Optional HTTP Range header
      * @return StreamInterface
      * @throws Exception
      */
-    public function getFileStream(string $fileId): StreamInterface
+    public function getFileStream(string $fileId, ?string $rangeHeader = null): StreamInterface
     {
-        return $this->getFileContent($fileId)->getBody();
+        return $this->getFileContent($fileId, $rangeHeader)->getBody();
     }
 
     /**
@@ -455,7 +506,7 @@ class GoogleDriveService
 
     /**
      * Stream a Google Drive file directly to the HTTP client (browser).
-     * Works for both public and private files without exposing Drive URLs.
+     * Supports HTTP 206 Partial Content (Range requests) for video/audio playback & seeking.
      *
      * @param string $fileId           Google Drive file ID
      * @param bool   $download         True for attachment download, false for inline display
@@ -483,27 +534,354 @@ class GoogleDriveService
             return;
         }
 
-        $stream = $this->getFileStream($fileId);
+        $rangeHeader = (!$download && !empty($_SERVER['HTTP_RANGE'])) ? $_SERVER['HTTP_RANGE'] : null;
+        $response = $this->getFileContent($fileId, $rangeHeader);
+        $statusCode = $response->getStatusCode();
+        $stream = $response->getBody();
+
         $mimeType = $meta->getMimeType() ?: 'application/octet-stream';
         $fileName = $meta->getName() ?: ($fileId . '.bin');
         $disposition = $download ? 'attachment' : 'inline';
 
         if (!headers_sent()) {
+            http_response_code($statusCode === 206 ? 206 : ($statusCode >= 400 ? $statusCode : 200));
             header('Content-Type: ' . $mimeType);
-            if ($meta->getSize()) {
+            header('Accept-Ranges: bytes');
+            if ($statusCode === 206 && $response->hasHeader('Content-Range')) {
+                header('Content-Range: ' . $response->getHeaderLine('Content-Range'));
+            }
+            if ($response->hasHeader('Content-Length')) {
+                header('Content-Length: ' . $response->getHeaderLine('Content-Length'));
+            } elseif ($meta->getSize() && $statusCode !== 206) {
                 header('Content-Length: ' . $meta->getSize());
             }
             if ($etag) {
                 header('ETag: ' . $etag);
             }
-            header('Cache-Control: public, max-age=86400');
+            $isSigned = isset($_GET['token']) || isset($_GET['sig']) || isset($_GET['expires']);
+            header('Cache-Control: ' . ($isSigned ? 'private, max-age=60' : 'public, max-age=86400'));
             header('Content-Disposition: ' . $disposition . '; filename="' . addslashes(basename($fileName)) . '"');
         }
 
         while (!$stream->eof()) {
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(0);
+            }
             echo $stream->read(8192);
             flush();
         }
+    }
+
+    /**
+     * Proxy Google Drive's auto-generated thumbnail (for videos, PDFs, images)
+     * through your own domain without exposing any Google URL.
+     *
+     * @param string $fileId Google Drive file ID
+     * @param int    $width  Desired thumbnail width in pixels
+     * @return void
+     * @throws Exception
+     */
+    public function serveThumbnail(string $fileId, int $width = 400): void
+    {
+        $meta = $this->getFileMetadata($fileId);
+        $thumbUrl = $meta->getThumbnailLink();
+        if (!$thumbUrl) {
+            if (!headers_sent()) {
+                header('Cache-Control: no-store');
+                http_response_code(404);
+            }
+            return;
+        }
+
+        $thumbUrl = preg_replace('/=s\d+/', '=s' . max(64, $width), $thumbUrl);
+        $http = $this->getService()->getClient()->authorize();
+        $response = $http->request('GET', $thumbUrl, ['http_errors' => false]);
+
+        if ($response->getStatusCode() >= 400) {
+            if (!headers_sent()) {
+                http_response_code($response->getStatusCode());
+            }
+            return;
+        }
+
+        $contentType = $response->getHeaderLine('Content-Type') ?: 'image/jpeg';
+        if (!headers_sent()) {
+            $isSigned = isset($_GET['token']) || isset($_GET['sig']) || isset($_GET['expires']);
+            header('Content-Type: ' . $contentType);
+            header('Cache-Control: ' . ($isSigned ? 'private, max-age=60' : 'public, max-age=86400'));
+            if ($response->hasHeader('Content-Length')) {
+                header('Content-Length: ' . $response->getHeaderLine('Content-Length'));
+            }
+        }
+        echo $response->getBody()->getContents();
+    }
+
+    /**
+     * List files inside a Google Drive folder (supports nested paths like "App/Videos").
+     *
+     * @param string $folderName Folder name or path
+     * @param int    $pageSize   Maximum number of files to return
+     * @return Drive\DriveFile[]
+     * @throws Exception
+     */
+    public function listFiles(string $folderName, int $pageSize = 50): array
+    {
+        return $this->callWithRetry(function () use ($folderName, $pageSize) {
+            $service = $this->getService();
+            $folderId = $this->getOrCreateFolderPath($folderName);
+            $res = $service->files->listFiles([
+                'q' => "'{$folderId}' in parents and trashed = false",
+                'pageSize' => $pageSize,
+                'fields' => 'files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
+                'orderBy' => 'createdTime desc',
+                'supportsAllDrives' => true,
+                'includeItemsFromAllDrives' => true,
+            ]);
+            return $res->getFiles();
+        });
+    }
+
+    /**
+     * Generate an expiring HMAC-SHA256 signature for a public/masked ID.
+     *
+     * @return array{expires: int, sig: string}
+     */
+    public static function signUrl(string $publicId, string $secret, int $ttlSeconds = 3600, string $bindKey = ''): array
+    {
+        $expires = time() + $ttlSeconds;
+        $payload = $bindKey !== '' ? ($publicId . '|' . $expires . '|' . $bindKey) : ($publicId . '|' . $expires);
+        $sig = hash_hmac('sha256', $payload, $secret);
+        return ['expires' => $expires, 'sig' => $sig];
+    }
+
+    /**
+     * Verify an expiring HMAC-SHA256 signature.
+     */
+    public static function verifySignature(string $publicId, int $expires, string $sig, string $secret, string $bindKey = ''): bool
+    {
+        if ($secret === '' || $sig === '' || $expires < time()) {
+            return false;
+        }
+        $payload = $bindKey !== '' ? ($publicId . '|' . $expires . '|' . $bindKey) : ($publicId . '|' . $expires);
+        $expected = hash_hmac('sha256', $payload, $secret);
+        return hash_equals($expected, $sig);
+    }
+
+    /**
+     * Encrypt publicId + expiry (+ optional bindKey) into a single opaque AES-256-GCM token.
+     */
+    public static function encryptToken(
+        string $publicId,
+        string $secret,
+        int $expiresInMinutes = 10,
+        string $bindKey = ''
+    ): string {
+        if ($secret === '') {
+            throw new Exception('Signing secret is required to encrypt tokens.');
+        }
+        $key = hash('sha256', $secret, true);
+        $iv = random_bytes(12);
+        $payload = ['id' => $publicId, 'exp' => time() + (max(1, $expiresInMinutes) * 60)];
+        if ($bindKey !== '') {
+            $payload['b'] = $bindKey;
+        }
+        $json = json_encode($payload, JSON_UNESCAPED_SLASHES);
+        $tag = '';
+        $ciphertext = openssl_encrypt($json, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+        if ($ciphertext === false) {
+            throw new Exception('Token encryption failed.');
+        }
+        return rtrim(strtr(base64_encode($iv . $tag . $ciphertext), '+/', '-_'), '=');
+    }
+
+    /**
+     * Decrypt and validate an AES-256-GCM token against expected publicId, expiry, and bindKey.
+     */
+    public static function decryptToken(
+        string $token,
+        string $secret,
+        string $expectedPublicId = '',
+        string $bindKey = ''
+    ): ?array {
+        if ($secret === '' || $token === '') {
+            return null;
+        }
+        $padded = strtr($token, '-_', '+/') . str_repeat('=', (4 - (strlen($token) % 4)) % 4);
+        $raw = base64_decode($padded, true);
+        if ($raw === false || strlen($raw) < 29) {
+            return null;
+        }
+        $iv = substr($raw, 0, 12);
+        $tag = substr($raw, 12, 16);
+        $ciphertext = substr($raw, 28);
+        $key = hash('sha256', $secret, true);
+
+        $json = openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+        if ($json === false) {
+            return null;
+        }
+        $data = json_decode($json, true);
+        if (!is_array($data) || !isset($data['id'], $data['exp'])) {
+            return null;
+        }
+        if ((int) $data['exp'] < time()) {
+            return null;
+        }
+        if ($expectedPublicId !== '' && !hash_equals((string) $data['id'], $expectedPublicId)) {
+            return null;
+        }
+        if ($bindKey !== '' && !hash_equals((string) ($data['b'] ?? ''), $bindKey)) {
+            return null;
+        }
+        return $data;
+    }
+
+    /**
+     * Build a signed URL with a single encrypted ?token=... parameter (dynamic expiry in minutes).
+     */
+    public function createSignedUrl(
+        string $baseUrl,
+        string $publicId,
+        int $expiresInMinutes = 10,
+        string $bindKey = '',
+        ?string $secret = null
+    ): string {
+        $key = $secret ?? $this->signingSecret;
+        $token = self::encryptToken($publicId, $key, $expiresInMinutes, $bindKey);
+        $sep = strpos($baseUrl, '?') === false ? '?' : '&';
+        return $baseUrl . $sep . 'token=' . $token;
+    }
+
+    /**
+     * Multi-layer hotlink + signature verification (Origin/Referer + Sec-Fetch-Site + HMAC + Expiry).
+     */
+    public static function verifyHotlinkAndSignature(
+        string $publicId,
+        int $expires,
+        string $sig,
+        string $secret,
+        array $allowedDomains = [],
+        string $bindKey = '',
+        bool $strictReferer = false,
+        ?string $referer = null,
+        ?string $origin = null,
+        ?string $secFetchSite = null
+    ): bool {
+        if ($secFetchSite === 'cross-site') {
+            return false;
+        }
+
+        if (!empty($allowedDomains)) {
+            $source = $origin ?: $referer;
+            if ($source) {
+                $host = strtolower((string) parse_url($source, PHP_URL_HOST));
+                $matched = false;
+                foreach ($allowedDomains as $domain) {
+                    $d = strtolower(trim($domain));
+                    if ($d !== '' && ($host === $d || substr($host, -strlen('.' . $d)) === '.' . $d)) {
+                        $matched = true;
+                        break;
+                    }
+                }
+                if (!$matched) {
+                    return false;
+                }
+            } elseif ($strictReferer) {
+                return false;
+            }
+        }
+
+        return self::verifySignature($publicId, $expires, $sig, $secret, $bindKey);
+    }
+
+    /**
+     * Verify current HTTP request access using ?token=... (or legacy ?expires=&sig=) and hotlink headers.
+     */
+    public function verifyRequestAccess(
+        string $publicId,
+        array $allowedDomains = [],
+        string $bindKey = '',
+        bool $strictReferer = false,
+        ?string $secret = null
+    ): bool {
+        $key = $secret ?? $this->signingSecret;
+        if (($_SERVER['HTTP_SEC_FETCH_SITE'] ?? null) === 'cross-site') {
+            return false;
+        }
+        if (!empty($allowedDomains)) {
+            $source = $_SERVER['HTTP_ORIGIN'] ?? ($_SERVER['HTTP_REFERER'] ?? null);
+            if ($source) {
+                $host = strtolower((string) parse_url($source, PHP_URL_HOST));
+                $matched = false;
+                foreach ($allowedDomains as $domain) {
+                    $d = strtolower(trim($domain));
+                    if ($d !== '' && ($host === $d || substr($host, -strlen('.' . $d)) === '.' . $d)) {
+                        $matched = true;
+                        break;
+                    }
+                }
+                if (!$matched) {
+                    return false;
+                }
+            } elseif ($strictReferer) {
+                return false;
+            }
+        }
+
+        if (isset($_GET['token']) && $_GET['token'] !== '') {
+            return self::decryptToken((string) $_GET['token'], $key, $publicId, $bindKey) !== null;
+        }
+
+        $expires = isset($_GET['expires']) ? (int) $_GET['expires'] : 0;
+        $sig = isset($_GET['sig']) ? (string) $_GET['sig'] : '';
+        return self::verifySignature($publicId, $expires, $sig, $key, $bindKey);
+    }
+
+    /**
+     * Convert non-browser-compatible video codecs (e.g. HEVC/H.265, MOV, MKV, AVI)
+     * to universal H.264/AAC MP4 (+faststart) when ffmpeg/ffprobe are available.
+     * Returns the converted temp file path (caller should unlink if !== $filePath).
+     */
+    public static function ensureWebCompatibleVideo(string $filePath): string
+    {
+        if (!function_exists('exec')) {
+            return $filePath;
+        }
+
+        $ffprobe = trim((string) @shell_exec('command -v ffprobe'));
+        $ffmpeg = trim((string) @shell_exec('command -v ffmpeg'));
+        if ($ffprobe === '' || $ffmpeg === '') {
+            return $filePath;
+        }
+
+        $codec = trim((string) @shell_exec(
+            $ffprobe . ' -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 '
+            . escapeshellarg($filePath) . ' 2>/dev/null'
+        ));
+        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        $webCodecs = ['vp8', 'vp9', 'av1'];
+        $webContainers = ['webm'];
+
+        if (in_array($codec, $webCodecs, true) && in_array($ext, $webContainers, true)) {
+            return $filePath;
+        }
+        if ($codec === '') {
+            return $filePath;
+        }
+
+        $outPath = sys_get_temp_dir() . '/gdrive_web_' . uniqid('', true) . '.webm';
+        $cmd = $ffmpeg . ' -y -i ' . escapeshellarg($filePath)
+            . ' -c:v libvpx -b:v 2M -crf 10 -deadline realtime -cpu-used 4 -c:a libopus '
+            . escapeshellarg($outPath) . ' 2>/dev/null';
+        @exec($cmd, $out, $code);
+
+        if ($code === 0 && file_exists($outPath) && filesize($outPath) > 0) {
+            return $outPath;
+        }
+        if (file_exists($outPath)) {
+            @unlink($outPath);
+        }
+        return $filePath;
     }
 
     private function callWithRetry(callable $callback)

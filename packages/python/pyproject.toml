@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-google-drive-uploader"
+version = "1.0.0"
+description = "A robust, self-healing Google Drive Uploader for Python with automatic token lifecycle, nested folders, alt=media streaming, and clean-URL serving helpers."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+  {name = "Sandip Mandal", email = "mr_sandip@zohomail.in"}
+]
+keywords = ["google-drive", "google-api", "oauth2", "upload", "streaming", "fastapi", "flask"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+  "google-api-python-client>=2.100.0",
+  "google-auth-oauthlib>=1.1.0",
+  "google-auth-httplib2>=0.2.0",
+  "cryptography>=41.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "build>=1.0", "twine>=5.0"]
+
+[project.urls]
+Homepage = "https://github.com/mrsandipmandal/google-drive-uploader"
+Issues = "https://github.com/mrsandipmandal/google-drive-uploader/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]

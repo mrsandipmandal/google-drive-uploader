@@ -142,6 +142,40 @@ class GoogleDriveServiceTest extends TestCase
         $this->assertCount(0, $history);
     }
 
+    public function testSignUrlAndVerifySignature(): void
+    {
+        $signed = GoogleDriveService::signUrl('543255100246635', 'my-secret', 60);
+        $this->assertTrue(GoogleDriveService::verifySignature('543255100246635', $signed['expires'], $signed['sig'], 'my-secret'));
+        $this->assertFalse(GoogleDriveService::verifySignature('543255100246635', $signed['expires'], 'bad-sig', 'my-secret'));
+        $this->assertFalse(GoogleDriveService::verifySignature('543255100246635', time() - 10, $signed['sig'], 'my-secret'));
+    }
+
+    public function testCreateSignedUrlAndHotlinkVerification(): void
+    {
+        $service = $this->getServiceWithoutAuth();
+        $url = $service->createSignedUrl('https://example.com/image/543.jpg?thumb=1', '543', 5, '1.2.3.4', 'my-secret');
+        $this->assertStringContainsString('token=', $url);
+        $this->assertStringNotContainsString('expires=', $url);
+        $this->assertStringNotContainsString('sig=', $url);
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $q);
+        $data = GoogleDriveService::decryptToken($q['token'], 'my-secret', '543', '1.2.3.4');
+        $this->assertNotNull($data);
+        $this->assertSame('543', $data['id']);
+
+        $this->assertNull(GoogleDriveService::decryptToken($q['token'] . 'x', 'my-secret', '543', '1.2.3.4'));
+        $this->assertNull(GoogleDriveService::decryptToken($q['token'], 'my-secret', '999', '1.2.3.4'));
+        $this->assertNull(GoogleDriveService::decryptToken($q['token'], 'my-secret', '543', '9.9.9.9'));
+
+        $this->assertTrue(GoogleDriveService::verifyHotlinkAndSignature(
+            '543', time() + 60, GoogleDriveService::signUrl('543', 'my-secret', 60, '1.2.3.4')['sig'],
+            'my-secret', ['example.com'], '1.2.3.4', false, 'https://example.com/page', null, 'same-origin'
+        ));
+        $this->assertFalse(GoogleDriveService::verifyHotlinkAndSignature(
+            '543', time() + 60, 'bad', 'my-secret', ['example.com'], '1.2.3.4', false, 'https://evil.com/page', null, 'cross-site'
+        ));
+    }
+
     private function getServiceWithMockResponses(array $responses, array &$history): GoogleDriveService
     {
         $service = $this->getServiceWithoutAuth();

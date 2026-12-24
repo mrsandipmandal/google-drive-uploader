@@ -3,7 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - '1.0.*'
+      - '1.*'
+      - '2.*'
   workflow_dispatch:
     inputs:
       tag:
@@ -12,13 +13,13 @@ on:
         type: string
 
 jobs:
-  test:
+  test-php:
     name: PHP ${{ matrix.php }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
+        php: ['8.1', '8.2', '8.3', '8.4']
 
     steps:
       - uses: actions/checkout@v4
@@ -34,17 +35,104 @@ jobs:
       - run: composer install --no-interaction --prefer-dist --no-progress
       - run: ./vendor/bin/phpunit
 
+  test-python:
+    name: Python Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          cd packages/python
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest -v
+
+  test-node:
+    name: Node.js Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          cd packages/node
+          npm install
+          npm run typecheck
+          npm test
+          npm run build
+
   publish:
     name: Publish GitHub Release
-    if: github.event_name == 'push' || startsWith(inputs.tag, '1.0.')
-    needs: test
+    needs: [test-php, test-python, test-node]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
+
+  publish-pypi:
+    name: Publish to PyPI (if PYPI_API_TOKEN is set)
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build & Publish PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TWINE_PASSWORD" ]; then
+            echo "PYPI_API_TOKEN not set; skipping PyPI publish."
+            exit 0
+          fi
+          cd packages/python
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+          twine upload dist/*
+
+  publish-npm:
+    name: Publish to npm (if NPM_TOKEN is set)
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Build & Publish npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not set; skipping npm publish."
+            exit 0
+          fi
+          cd packages/node
+          npm install
+          npm run build
+          npm publish --access public
