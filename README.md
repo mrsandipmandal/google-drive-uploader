@@ -5,39 +5,56 @@
 [![License](https://img.shields.io/packagist/l/open-php/google-drive-uploader.svg?style=flat-square)](https://packagist.org/packages/open-php/google-drive-uploader)
 [![CI](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml)
 
-A production-ready, self-healing Google Drive Uploader & Media Proxy library available for **PHP**, **Python**, and **Node.js / TypeScript**.
+A production-ready, self-healing Google Drive Uploader, Cloud Sync & Media Proxy library available for **PHP**, **Python**, and **Node.js / TypeScript**.
 
-Upload images, videos, audio, PDFs, and documents **privately** to Google Drive, and serve or download them through your own clean domain URLs (e.g. `https://example.com/image/543255100246635.jpg`) **without exposing `drive.google.com` links**, without `.htaccess`, and with **0 bytes** of media stored on your web server.
+Upload images, videos, audio, PDFs, and documents **privately** to Google Drive, sync entire local server directories with zero downtime, and serve, optimize, or download files through your own clean domain URLs (e.g. `https://example.com/media/543255100246635.jpg?token=...`) **without exposing `drive.google.com` links**, without `.htaccess`, and with **0 bytes** of media stored on your web server.
 
 ---
 
 ## Multi-Language Packages
 
-| Language | Package | Install Command | Source |
+| Language | Package | Install Command | Documentation |
 | :--- | :--- | :--- | :--- |
-| **PHP (7.4+ / 8.x)** | `open-php/google-drive-uploader` | `composer require open-php/google-drive-uploader` | [`src/GoogleDriveService.php`](src/GoogleDriveService.php) |
-| **Python (3.9+)** | `open-google-drive-uploader` | `pip install open-google-drive-uploader` | [`packages/python`](packages/python) |
-| **Node.js / TS (18+)** | `open-gdrive-uploader` | `npm install open-gdrive-uploader` | [`packages/node`](packages/node) |
+| **PHP (7.4+ / 8.x)** | `open-php/google-drive-uploader` | `composer require open-php/google-drive-uploader` | [Below](#php-usage) · [`src/GoogleDriveService.php`](src/GoogleDriveService.php) |
+| **Python (3.9+)** | `open-google-drive-uploader` | `pip install open-google-drive-uploader` | [`packages/python/README.md`](packages/python/README.md) |
+| **Node.js / TS (18+)** | `open-google-drive-uploader` | `npm install open-google-drive-uploader` | [`packages/node/README.md`](packages/node/README.md) |
 
 ---
 
 ## Features
 
-- **Self-Healing OAuth2 Auth**: Automatically catches `401` errors, refreshes expired access tokens using `refresh_token`, and retries the operation.
+### Authentication & Reliability
+- **Self-Healing OAuth2 Auth**: Automatically catches `401` errors, refreshes expired access tokens using `refresh_token`, and retries the operation. Shared `token.json` format works across PHP, Python, and Node.js.
+- **Service Account Support (`"type": "service_account"`)**: Automatically detects Google Service Account JSON keys—no `token.json` or 7-day Testing-mode expiry, ideal for background workers, cron jobs, and production backends.
+- **Metadata Caching**: Caches `getFileMetadata()` responses in memory (default 5 minutes, configurable via `setMetadataCacheTtl()`) so `<video>` seeking drops from ~300 ms API calls to `< 2 ms`.
+
+### Upload, Sync & Migration
 - **Auto-Create Nested Folders**: Automatically resolves or creates slash-separated paths such as `App/Media/2026`.
-- **Resumable Large File Uploads**: Automatically switches to chunked resumable uploads (`MediaFileUpload`) for files > 5 MB so large videos never exhaust server memory.
-- **Clean-URL Media Proxy (`serveFile`)**: Stream private or public Drive files from your own domain with `ETag` (`304 Not Modified`), `Cache-Control`, `inline` display, or `?download=1` (`attachment`), plus optional `blockDirectVisit` (`Sec-Fetch-Dest`) protection.
+- **Resumable Large File Uploads + Progress Callback (`onProgress`)**: Automatically switches to chunked resumable uploads (`MediaFileUpload`) for files > 5 MB with real-time percentage callbacks.
+- **MD5 Deduplication (`findByMd5`)**: Skip re-uploading identical files already stored in the target folder.
+- **Upload from URL (`uploadFromUrl`)**: Stream remote HTTP/HTTPS URLs directly to Google Drive via a temporary file without manual download scripts.
+- **Recursive Directory Sync (`syncDirectory`)**: Recursively upload a local directory tree (preserving subfolder structure) to Google Drive, with MD5 deduplication and optional `pruneVerified` to delete local files only after verifying remote MD5 matches.
+
+### Media Proxy, Optimization & Delivery
+- **Clean-URL Media Proxy (`serveFile`)**: Stream private or public Drive files from your own domain with `ETag` (`304 Not Modified`), `Cache-Control`, `inline` display, `?download=1` (`attachment`), and optional `blockDirectVisit` (`Sec-Fetch-Dest`) protection.
+- **Hybrid Serving (`serveHybrid`)**: Serve from a local file path (with full `206 Range` and `ETag`) if it still exists on disk, and transparently fall back to streaming from Google Drive once pruned—enabling zero-downtime server-to-Drive migration.
 - **Video & Audio Seeking (`HTTP 206 Partial Content`)**: Relays `Range` requests to Google Drive so `<video>` and `<audio>` play and seek smoothly across browsers.
 - **Private Thumbnail Proxy (`serveThumbnail`)**: Proxies Drive's auto-generated thumbnails for videos, PDFs, and images via `?thumb=1` without exposing Google URLs.
+- **On-the-Fly Image Optimization (`serveOptimizedImage`)**: Resize and transcode images to `webp`, `jpeg`, or `png` with custom width and quality (uses GD/Imagick in PHP, Pillow in Python, Sharp in Node.js) with graceful fallback to `serveFile()`.
 - **Universal Web Video Conversion (`ensureWebCompatibleVideo`)**: Optional `ffmpeg` helper that converts HEVC/H.265, `.mov`, `.mkv`, or `.avi` uploads into browser-universal WebM (`VP8 + Opus`).
-- **Signed Expiring URLs (`HMAC-SHA256`)**: `signUrl()` and `verifySignature()` helpers to prevent hotlinking.
-- **Folder Listing & File Management**: `listFiles()`, `renameFile()`, `deleteFile()`, `setPublicPermissions()`, `downloadFile()`.
+
+### Drive Management, Export & Security
+- **Google Workspace Export (`exportFile`)**: Export Google Docs, Sheets, and Slides to PDF, DOCX, XLSX, CSV, or plain text.
+- **Multi-File ZIP Download (`createZipFromDriveFiles`)**: Bundle multiple Drive files into a single local `.zip` archive with automatic duplicate-filename handling.
+- **Soft Delete, Move, Search & Quota**: `trashFile()`, `restoreFile()`, `moveFile()`, `renameFile()`, `deleteFile()`, `listFilesPaginated()`, `searchFiles()`, and `getStorageQuota()`.
+- **Defense-in-Depth (`AES-256-GCM` Hotlink Protection)**: 3-layer security with encrypted single-token URLs (`?token=...`), dynamic minute-based expiry, `Origin`/`Referer`/`Sec-Fetch-Site` validation, and optional IP/session binding.
+- **1-Line Framework Auto-Wiring**: Built-in **Laravel** `GoogleDriveServiceProvider`, **Express** `createExpressMediaHandler()`, and **FastAPI** `create_fastapi_router()`.
 
 ---
 
 ## Live Demo Screenshots
 
-All three packages include an interactive demo showcasing chunked uploads, masked URLs, video playback with thumbnails, audio players, PDF thumbnail/viewer, rename, make public, and delete:
+All three packages include an interactive demo showcasing chunked uploads, masked URLs, video playback with thumbnails, audio players, PDF thumbnail/viewer, search, quota, rename, make public, trash/restore, and delete:
 
 ### PHP Demo (`examples/simple_upload.php`)
 ![PHP Google Drive Uploader Demo](docs/screenshots/php-demo.png)
@@ -54,56 +71,83 @@ All three packages include an interactive demo showcasing chunked uploads, maske
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create a project.
 2. Enable **Google Drive API**.
-3. Go to **Credentials** → **Create Credentials** → **OAuth Client ID** (**Web Application**).
-4. Add your exact callback URL to **Authorized redirect URIs** (e.g. `http://localhost/callback.php`).
-5. Download the JSON and save it as `credentials.json`.
+3. Choose an authentication mode:
+   - **OAuth2 (User Drive)**: Go to **Credentials** → **Create Credentials** → **OAuth Client ID** (**Web Application**), add your callback URL (e.g. `http://localhost/callback.php`), and download `credentials.json`.
+   - **Service Account (Server-to-Server / Production)**: Go to **Credentials** → **Create Credentials** → **Service Account**, create a JSON key, save it as `credentials.json`, and share your target Google Drive folder with the service account email.
 
-> **Security:** Keep `credentials.json` and `token.json` outside your public web root and never commit them to Git. While your OAuth consent screen is in **Testing** mode, refresh tokens expire after 7 days; publish the app to **In Production** for long-lived tokens.
+> **Security:** Keep `credentials.json` and `token.json` outside your public web root and never commit them to Git. While an OAuth2 consent screen is in **Testing** mode, refresh tokens expire after 7 days; publish the app to **In Production** or use a **Service Account** for long-lived tokens.
 
 ---
 
 ## PHP Usage
 
-### 1. Initialization & First-Time Auth
+### 1. Initialization (OAuth2 or Service Account)
 
 ```php
 use Open\GoogleDrive\GoogleDriveService;
 
-$drive = new GoogleDriveService('path/to/credentials.json', 'path/to/token.json');
+// OAuth2 mode
+$drive = new GoogleDriveService(
+    'path/to/credentials.json',
+    'path/to/token.json',
+    getenv('GDRIVE_SIGNING_SECRET')
+);
 
-if (!file_exists('path/to/token.json')) {
+if (!$drive->isServiceAccount() && !file_exists('path/to/token.json')) {
     $authUrl = $drive->getAuthUrl('http://localhost/callback.php');
     // Redirect user to $authUrl, then in callback:
     // $drive->authenticate($_GET['code'], 'http://localhost/callback.php');
 }
+
+// Service Account mode (auto-detected when credentials.json has "type": "service_account")
+$saDrive = new GoogleDriveService('path/to/service-account.json');
 ```
 
-### 2. Upload, Manage & Download
+### 2. Upload, Progress Callback, MD5 Deduplication & URL Upload
 
 ```php
-// Upload privately ($makePublic = false) — only your server can read it
-$file = $drive->uploadFile('/path/to/video.mp4', 'App/Videos', false);
+// Upload privately ($makePublic = false) with real-time progress & MD5 deduplication
+$file = $drive->uploadFile(
+    '/path/to/video.mp4',
+    'App/Videos',
+    false,
+    null,
+    function (int $uploadedBytes, int $totalBytes, float $percent) {
+        error_log("Upload progress: {$percent}%");
+    },
+    true // deduplicate by MD5
+);
 $fileId = $file->getId();
 
 // Batch upload multiple files (creates folder only once)
 $uploaded = $drive->uploadFiles(['/path/to/a.jpg', '/path/to/b.png'], 'App/Photos', false);
 
-// List files in a folder
-$files = $drive->listFiles('App/Videos', 20);
-
-// Rename, make public, download, or delete
-$drive->renameFile($fileId, 'intro-video.mp4');
-$drive->setPublicPermissions($fileId);
-$drive->downloadFile($fileId, '/path/to/local/video.mp4');
-$drive->deleteFile($fileId);
+// Upload directly from a remote URL
+$remoteFile = $drive->uploadFromUrl('https://example.com/report.pdf', 'App/Reports', false);
 ```
 
-### 3. Serve Clean URLs Without Exposing Drive Links
-
-Works in any PHP file via `PATH_INFO` (zero `.htaccess` needed) or inside a Laravel/framework route:
+### 3. Recursive Directory Sync (Zero-Downtime Server Migration)
 
 ```php
-// Display inline (supports HTTP 206 Range for video/audio seeking & ETag 304)
+// Sync an entire local directory tree to Drive, verify remote MD5, and optionally prune local copies
+$result = $drive->syncDirectory(
+    '/var/www/app/storage/uploads',
+    'App/Backups/Uploads',
+    true, // pruneVerified: delete local file only after remote MD5 matches
+    function (string $localPath, $uploadedFile) {
+        // Update your DB row with $uploadedFile->getId()
+    }
+);
+// Returns: ['synced' => 42, 'pruned' => 42, 'failed' => []]
+```
+
+### 4. Hybrid Serving, Clean URLs & On-the-Fly Image Optimization
+
+```php
+// Hybrid serving: serves local file if present on disk, falls back to Google Drive if pruned
+$drive->serveHybrid($driveFileId, '/var/www/app/storage/uploads/photo.jpg');
+
+// Standard Drive proxy (supports HTTP 206 Range for video/audio seeking & ETag 304)
 $drive->serveFile($fileId);
 
 // Force download (Content-Disposition: attachment)
@@ -112,32 +156,69 @@ $drive->serveFile($fileId, true);
 // Serve Drive's auto-generated thumbnail (for videos, PDFs, images)
 $drive->serveThumbnail($fileId, 400);
 
-// Generate & verify expiring signed URLs (HMAC-SHA256)
-$signed = GoogleDriveService::signUrl($publicId, 'your-app-secret', 3600);
-$isValid = GoogleDriveService::verifySignature($publicId, $signed['expires'], $signed['sig'], 'your-app-secret');
+// On-the-fly resize & WebP/JPEG/PNG transcoding (requires GD or Imagick; falls back to serveFile)
+$drive->serveOptimizedImage($fileId, width: 800, quality: 80, format: 'webp');
 ```
 
-### 4. PHP API Reference
+### 5. Search, Pagination, Trash/Restore, Export, ZIP & Quota
+
+```php
+// Paginated folder listing
+$page = $drive->listFilesPaginated('App/Videos', 20, $nextPageToken);
+
+// Search files across Drive
+$results = $drive->searchFiles("name contains 'invoice' and trashed = false", 20);
+
+// Soft delete (move to Trash), restore, move, rename, or permanently delete
+$drive->trashFile($fileId);
+$drive->restoreFile($fileId);
+$drive->moveFile($fileId, 'App/Archive/2026');
+$drive->renameFile($fileId, 'intro-video.mp4');
+$drive->deleteFile($fileId);
+
+// Export Google Docs/Sheets/Slides (e.g., Google Doc -> PDF)
+$pdfBytes = $drive->exportFile($googleDocId, 'application/pdf', '/tmp/doc.pdf');
+
+// Bundle multiple Drive files into a single ZIP archive
+$zipPath = $drive->createZipFromDriveFiles([$fileId1, $fileId2], '/tmp/bundle.zip');
+
+// Check Drive storage quota
+$quota = $drive->getStorageQuota(); // ['limit' => ..., 'usage' => ..., 'usageInDrive' => ...]
+```
+
+### 6. PHP API Reference
 
 | Method | Description |
 | :--- | :--- |
+| `isServiceAccount(): bool` | Check whether loaded credentials use a Google Service Account |
 | `getAuthUrl(string $redirectUri): string` | Generate Google OAuth2 login URL |
 | `authenticate(string $code, string $redirectUri): array` | Exchange OAuth code and save `token.json` |
-| `uploadFile(string $filePath, string $folderName, bool $makePublic = true, ?string $fileName = null)` | Upload file (auto-resumable for > 5 MB) |
+| `uploadFile($filePath, $folderName, $makePublic = true, $fileName = null, ?callable $onProgress = null, bool $deduplicate = false)` | Upload file (auto-resumable > 5 MB, optional progress & MD5 dedup) |
 | `uploadFiles(array $filePaths, string $folderName, bool $makePublic = true): array` | Batch upload to a folder |
+| `uploadFromUrl(string $url, string $folderName, bool $makePublic = true, ?string $fileName = null)` | Download remote URL and upload to Drive |
+| `syncDirectory(string $localDir, string $remoteFolder, bool $pruneVerified = false, ?callable $onFileSynced = null): array` | Recursively sync local directory to Drive with optional MD5-verified pruning |
+| `findByMd5(string $filePath, ?string $folderName = null)` | Find existing non-trashed file matching local MD5 |
 | `listFiles(string $folderName, int $pageSize = 50): array` | List files in a folder with metadata |
+| `listFilesPaginated(string $folderName, int $pageSize = 50, ?string $pageToken = null): array` | Paginated listing returning `['files' => ..., 'nextPageToken' => ...]` |
+| `searchFiles(string $query, int $pageSize = 20, ?string $pageToken = null): array` | Search files using Drive query syntax |
+| `getStorageQuota(): array` | Return Drive storage `limit`, `usage`, `usageInDrive`, `usageInDriveTrash` |
 | `renameFile(string $fileId, string $newName)` | Rename a file on Drive |
+| `moveFile(string $fileId, string $targetFolderPath)` | Move a file to another Drive folder path |
+| `trashFile(string $fileId)` / `restoreFile(string $fileId)` | Soft-delete to Trash or restore from Trash |
 | `deleteFile(string $fileId): void` | Permanently delete a file |
 | `setPublicPermissions(string $fileId): void` | Grant `anyone` read access |
+| `setMetadataCacheTtl(int $seconds): void` / `clearMetadataCache(?string $fileId = null): void` | Configure or clear in-memory metadata cache |
 | `getFileMetadata(string $fileId)` | Fetch `id, name, mimeType, size, md5Checksum, thumbnailLink, videoMediaMetadata` |
 | `getFileStream(string $fileId, ?string $rangeHeader = null)` | Get PSR-7 stream via `alt=media` |
 | `downloadFile(string $fileId, string $destPath): void` | Stream Drive file to local disk |
+| `exportFile(string $fileId, string $exportMimeType, ?string $destPath = null): string` | Export Google Workspace Docs/Sheets/Slides to target MIME type |
+| `createZipFromDriveFiles(array $fileIds, string $destZipPath): string` | Bundle multiple Drive files into a local ZIP archive |
 | `serveFile(string $fileId, bool $download = false, bool $blockDirectVisit = false): void` | Stream to HTTP client with `206 Range` & `ETag` |
+| `serveHybrid(string $driveFileId, ?string $localPath = null, bool $download = false): void` | Serve from local disk if present, else stream from Drive |
 | `serveThumbnail(string $fileId, int $width = 400): void` | Proxy Drive thumbnail to HTTP client |
-| `getEmbedLink / getPreviewLink / getThumbnailLink` | Generate direct Google Drive URLs (public files) |
-| `signUrl()` / `verifySignature()` | Create & verify HMAC-SHA256 expiring signatures (with optional `bindKey`) |
-| `createSignedUrl($baseUrl, $publicId, $expiresInMinutes = 10, $bindKey = '')` | Build a signed URL with dynamic expiry in minutes |
-| `verifyHotlinkAndSignature(...)` / `verifyRequestAccess(...)` | Enforce 3-layer hotlink protection (`Sec-Fetch-Site`, `Origin`/`Referer`, HMAC + expiry) |
+| `serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp'): void` | Resize/transcode image on-the-fly (`webp`/`jpeg`/`png`) |
+| `createSignedUrl($baseUrl, $publicId, $expiresInMinutes = 10, $bindKey = '')` | Build an `AES-256-GCM` encrypted `?token=...` URL |
+| `verifyRequestAccess($publicId, $allowedDomains = [], $bindKey = '', $strictReferer = false)` | Enforce 3-layer hotlink + token verification |
 | `ensureWebCompatibleVideo(string $filePath): string` | Convert HEVC/MOV/MKV to WebM (`VP8+Opus`) if `ffmpeg` is installed |
 
 ---
@@ -157,34 +238,14 @@ flowchart TD
     L3 -- "Match" --> Stream["Stream from Google Drive (Cache-Control: private)"]
 ```
 
-### How Each Layer Works
-
-1. **Layer 1 — Origin / Referer & `Sec-Fetch-Site` Guard:**
-   - Blocks requests where `Sec-Fetch-Site` is `cross-site` (for example, `<img src="https://yoursite.com/image/123.jpg">` embedded on an external site).
-   - Validates `Origin` / `Referer` against your `allowedDomains` allowlist (including subdomains).
-   - Supports optional `strictReferer = true` to also block direct address-bar requests with an empty `Referer`.
-
-2. **Layer 2 — Encrypted Single-Token (`AES-256-GCM`) with Dynamic Minute Expiry:**
-   - Configure your `signingSecret` once via constructor or `GDRIVE_SIGNING_SECRET` environment variable.
-   - `createSignedUrl()` encrypts `{id, exp, b?}` using **AES-256-GCM** (random 12-byte IV + 16-byte auth tag) into a single opaque `?token=...` parameter—so the expiry timestamp is hidden and any tampering fails decryption.
-   - Pass `$expiresInMinutes` dynamically per asset (e.g., `5` min for private videos, `15` min for dashboard images, `60` min for PDFs).
-
-3. **Layer 3 — Optional Client Binding (`bindKey`) & Private Cache Headers:**
-   - Optionally bind signatures to the user's IP address or session ID (`$bindKey`) so a copied link cannot be used from another device or server.
-   - Signed responses automatically send `Cache-Control: private, max-age=60` so shared CDNs/proxies never cache private signed media for unauthorized users.
-
-### Example (PHP)
+1. **Layer 1 — Origin / Referer & `Sec-Fetch-Site` Guard:** Blocks `Sec-Fetch-Site: cross-site` and validates `Origin` / `Referer` against your `allowedDomains` allowlist (including subdomains). Optional `strictReferer = true` also blocks direct address-bar visits with an empty `Referer`.
+2. **Layer 2 — Encrypted Single-Token (`AES-256-GCM`) with Dynamic Minute Expiry:** `createSignedUrl()` encrypts `{id, exp, b?}` using **AES-256-GCM** (random 12-byte IV + 16-byte auth tag) into a single opaque `?token=...` parameter—hiding the expiry timestamp and rejecting any tampering.
+3. **Layer 3 — Optional Client Binding (`bindKey`) & Private Cache Headers:** Bind tokens to a client IP or session ID (`bindKey`) and automatically emit `Cache-Control: private, max-age=60`.
 
 ```php
-$drive = new GoogleDriveService(
-    'path/to/credentials.json',
-    'path/to/token.json',
-    getenv('GDRIVE_SIGNING_SECRET')
-);
-
-// Generate URLs with dynamic expiry in minutes (e.g., 5 minutes for video, 15 for image)
-$videoUrl = $drive->createSignedUrl('https://example.com/image/123.mp4', '123', 5);
-$thumbUrl = $drive->createSignedUrl('https://example.com/image/123.mp4?thumb=1', '123', 5);
+// Generate URLs with dynamic expiry in minutes
+$videoUrl = $drive->createSignedUrl('https://example.com/media/123.mp4', '123', 5);
+$thumbUrl = $drive->createSignedUrl('https://example.com/media/123.mp4?thumb=1', '123', 5);
 
 // In your serving route:
 if (!$drive->verifyRequestAccess('123', ['example.com'])) {
@@ -198,36 +259,26 @@ $drive->serveFile($fileId);
 
 ## Laravel Integration
 
+This package includes auto-discovered `Open\GoogleDrive\Laravel\GoogleDriveServiceProvider`. Publish config or set `GDRIVE_CREDENTIALS_PATH`, `GDRIVE_TOKEN_PATH`, and `GDRIVE_SIGNING_SECRET` in `.env`, then inject `GoogleDriveService`:
+
 ```php
 // routes/web.php
-Route::post('/upload', [DriveController::class, 'upload'])->name('google.upload');
-Route::get('/google/callback', [DriveController::class, 'callback'])->name('google.callback');
 Route::get('/media/{publicId}.{ext}', [DriveController::class, 'serve'])->name('google.serve');
-```
 
-```php
 // app/Http/Controllers/DriveController.php
-public function serve(Request $request, string $publicId)
+public function serve(Request $request, string $publicId, GoogleDriveService $drive)
 {
-    $fileId = MediaFile::where('public_id', $publicId)->valueOrFail('drive_file_id');
-    $drive = $this->getDriveService();
+    $record = MediaFile::where('public_id', $publicId)->firstOrFail();
 
     if ($request->boolean('thumb')) {
-        $drive->serveThumbnail($fileId, 400);
+        $drive->serveThumbnail($record->drive_file_id, 400);
         return response('', 200);
     }
 
-    $drive->serveFile($fileId, $request->boolean('download'));
+    $drive->serveHybrid($record->drive_file_id, $record->local_path, $request->boolean('download'));
     return response('', 200);
 }
 ```
-
----
-
-## Python & Node.js Quick Start
-
-- **Python (`open-google-drive-uploader`):** See [`packages/python/README.md`](packages/python/README.md) for FastAPI / Flask `prepare_serve()` & `prepare_thumbnail()` examples.
-- **Node.js / TypeScript (`open-gdrive-uploader`):** See [`packages/node/README.md`](packages/node/README.md) for Express / Next.js `serveFile()` & `serveThumbnail()` examples.
 
 ---
 
@@ -235,13 +286,13 @@ public function serve(Request $request, string $publicId)
 
 ```bash
 # PHP
-./vendor/bin/phpunit
+composer validate --strict && ./vendor/bin/phpunit
 
 # Python
 cd packages/python && pytest
 
 # Node.js
-cd packages/node && npm test && npm run build
+cd packages/node && npm run typecheck && npm test && npm run build
 ```
 
 ## License

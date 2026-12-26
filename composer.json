@@ -39,5 +39,12 @@
     "prefer-stable": true,
     "require-dev": {
         "phpunit/phpunit": "^10"
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Open\\GoogleDrive\\Laravel\\GoogleDriveServiceProvider"
+            ]
+        }
     }
 }

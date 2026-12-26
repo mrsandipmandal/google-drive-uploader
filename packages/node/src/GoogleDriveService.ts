@@ -3,15 +3,33 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { google, type drive_v3 } from 'googleapis';
-import type { Credentials, OAuth2Client } from 'google-auth-library';
+import type { Credentials, GoogleAuth, OAuth2Client } from 'google-auth-library';
 
 export interface ServeFileOptions {
   download?: boolean;
   blockDirectVisit?: boolean;
+}
+
+export interface UploadFileOptions {
+  onProgress?: (uploaded: number, total: number) => void;
+  deduplicate?: boolean;
+}
+
+export interface PaginatedFilesResult {
+  files: drive_v3.Schema$File[];
+  nextPageToken?: string;
+}
+
+export interface StorageQuota {
+  limit: number;
+  usage: number;
+  usageInDrive: number;
+  freeBytes: number;
 }
 
 const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
@@ -33,17 +51,132 @@ function guessMimeType(filePath: string): string {
   return map[ext] ?? 'application/octet-stream';
 }
 
+async function computeFileMd5(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+async function streamToBuffer(stream: Readable): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf-8');
+    const crc = crc32(entry.data);
+    const compressed = zlib.deflateRawSync(entry.data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0x21, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(entry.data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, compressed);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0x21, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(entry.data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
 export class GoogleDriveService {
   private readonly credentialsPath: string;
-  private readonly tokenPath: string;
+  private readonly tokenPath?: string;
   private readonly signingSecret: string;
   private oauth2Client: OAuth2Client | null = null;
+  private googleAuth: GoogleAuth | null = null;
   private driveService: drive_v3.Drive | null = null;
+  private metadataCache = new Map<string, { data: drive_v3.Schema$File; expiresAt: number }>();
+  private metadataCacheTtlMs = 300_000;
 
-  constructor(credentialsPath: string, tokenPath: string, signingSecret?: string) {
+  constructor(credentialsPath: string, tokenPath?: string, signingSecret?: string) {
     this.credentialsPath = credentialsPath;
     this.tokenPath = tokenPath;
     this.signingSecret = signingSecret ?? process.env.GDRIVE_SIGNING_SECRET ?? '';
+  }
+
+  private isServiceAccount(): boolean {
+    if (!fs.existsSync(this.credentialsPath)) {
+      return false;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.credentialsPath, 'utf-8')) as { type?: string };
+      return raw?.type === 'service_account';
+    } catch {
+      return false;
+    }
   }
 
   private createOAuthClient(redirectUri?: string): OAuth2Client {
@@ -79,12 +212,15 @@ export class GoogleDriveService {
   }
 
   private saveToken(tokens: Credentials): void {
+    if (!this.tokenPath) {
+      throw new Error('tokenPath is required to save OAuth2 tokens.');
+    }
     fs.mkdirSync(path.dirname(this.tokenPath), { recursive: true });
     fs.writeFileSync(this.tokenPath, JSON.stringify(tokens, null, 2), 'utf-8');
   }
 
   private async refreshAccessToken(force = false): Promise<void> {
-    if (!fs.existsSync(this.tokenPath)) {
+    if (!this.tokenPath || !fs.existsSync(this.tokenPath)) {
       return;
     }
     const raw = JSON.parse(fs.readFileSync(this.tokenPath, 'utf-8')) as Credentials & { token?: string };
@@ -116,6 +252,15 @@ export class GoogleDriveService {
     if (this.driveService) {
       return this.driveService;
     }
+    if (this.isServiceAccount()) {
+      const auth = new google.auth.GoogleAuth({
+        keyFile: this.credentialsPath,
+        scopes: SCOPES,
+      });
+      this.googleAuth = auth;
+      this.driveService = google.drive({ version: 'v3', auth });
+      return this.driveService;
+    }
     await this.refreshAccessToken(false);
     if (!this.oauth2Client?.credentials?.access_token) {
       throw new Error('Google Drive Auth Required: Token file missing or invalid. Please authenticate.');
@@ -132,7 +277,9 @@ export class GoogleDriveService {
         ?? (err as { response?: { status?: number } })?.response?.status;
       if (status === 401) {
         this.driveService = null;
-        await this.refreshAccessToken(true);
+        if (!this.isServiceAccount()) {
+          await this.refreshAccessToken(true);
+        }
         return await fn();
       }
       throw err;
@@ -193,22 +340,62 @@ export class GoogleDriveService {
     return parentId!;
   }
 
+  async findByMd5(filePath: string, folderName?: string): Promise<drive_v3.Schema$File | null> {
+    const md5 = await computeFileMd5(filePath);
+    return this.callWithRetry(async () => {
+      const drive = await this.getService();
+      let q = `md5Checksum = '${md5}' and trashed = false`;
+      if (folderName) {
+        const folderId = await this.getOrCreateFolderPath(folderName);
+        q += ` and '${folderId}' in parents`;
+      }
+      const res = await drive.files.list({
+        q,
+        pageSize: 1,
+        fields: 'files(id, name, webViewLink, webContentLink, mimeType, size, md5Checksum)',
+        spaces: 'drive',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      return res.data.files?.[0] ?? null;
+    });
+  }
+
   async uploadFile(
     filePath: string,
     folderName: string,
     makePublic = true,
-    fileName?: string
+    fileName?: string,
+    options?: UploadFileOptions
   ): Promise<drive_v3.Schema$File> {
+    if (options?.deduplicate) {
+      const existing = await this.findByMd5(filePath, folderName);
+      if (existing) {
+        return existing;
+      }
+    }
+
     return this.callWithRetry(async () => {
       const drive = await this.getService();
       const folderId = await this.getOrCreateFolderPath(folderName);
       const name = fileName ?? path.basename(filePath);
       const mimeType = guessMimeType(filePath);
 
+      const total = options?.onProgress ? fs.statSync(filePath).size : 0;
+      const bodyStream = fs.createReadStream(filePath);
+      if (options?.onProgress) {
+        let uploaded = 0;
+        const onProgress = options.onProgress;
+        bodyStream.on('data', (chunk: Buffer | string) => {
+          uploaded += Buffer.byteLength(chunk);
+          onProgress(uploaded, total);
+        });
+      }
+
       const res = await drive.files.create({
         requestBody: { name, parents: [folderId] },
-        media: { mimeType, body: fs.createReadStream(filePath) },
-        fields: 'id, name, webViewLink, webContentLink, mimeType, size',
+        media: { mimeType, body: bodyStream },
+        fields: 'id, name, webViewLink, webContentLink, mimeType, size, md5Checksum',
         supportsAllDrives: true,
       });
 
@@ -236,10 +423,64 @@ export class GoogleDriveService {
       const drive = await this.getService();
       await drive.files.delete({ fileId, supportsAllDrives: true });
     });
+    this.clearMetadataCache(fileId);
+  }
+
+  async trashFile(fileId: string): Promise<drive_v3.Schema$File> {
+    const data = await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.files.update({
+        fileId,
+        requestBody: { trashed: true },
+        fields: 'id, name, trashed',
+        supportsAllDrives: true,
+      });
+      return res.data;
+    });
+    this.clearMetadataCache(fileId);
+    return data;
+  }
+
+  async restoreFile(fileId: string): Promise<drive_v3.Schema$File> {
+    const data = await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.files.update({
+        fileId,
+        requestBody: { trashed: false },
+        fields: 'id, name, trashed',
+        supportsAllDrives: true,
+      });
+      return res.data;
+    });
+    this.clearMetadataCache(fileId);
+    return data;
+  }
+
+  async moveFile(fileId: string, targetFolderPath: string): Promise<drive_v3.Schema$File> {
+    const data = await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const targetFolderId = await this.getOrCreateFolderPath(targetFolderPath);
+      const current = await drive.files.get({
+        fileId,
+        fields: 'parents',
+        supportsAllDrives: true,
+      });
+      const previousParents = (current.data.parents ?? []).join(',');
+      const res = await drive.files.update({
+        fileId,
+        addParents: targetFolderId,
+        ...(previousParents ? { removeParents: previousParents } : {}),
+        fields: 'id, name, parents',
+        supportsAllDrives: true,
+      });
+      return res.data;
+    });
+    this.clearMetadataCache(fileId);
+    return data;
   }
 
   async renameFile(fileId: string, newName: string): Promise<drive_v3.Schema$File> {
-    return this.callWithRetry(async () => {
+    const data = await this.callWithRetry(async () => {
       const drive = await this.getService();
       const res = await drive.files.update({
         fileId,
@@ -249,6 +490,8 @@ export class GoogleDriveService {
       });
       return res.data;
     });
+    this.clearMetadataCache(fileId);
+    return data;
   }
 
   async setPublicPermissions(fileId: string): Promise<void> {
@@ -260,6 +503,7 @@ export class GoogleDriveService {
         supportsAllDrives: true,
       });
     });
+    this.clearMetadataCache(fileId);
   }
 
   getEmbedLink(fileId: string): string {
@@ -274,8 +518,27 @@ export class GoogleDriveService {
     return `https://drive.google.com/thumbnail?sz=w${width}&id=${fileId}`;
   }
 
+  setMetadataCacheTtl(seconds: number): void {
+    this.metadataCacheTtlMs = Math.max(0, seconds) * 1000;
+  }
+
+  clearMetadataCache(fileId?: string): void {
+    if (fileId !== undefined) {
+      this.metadataCache.delete(fileId);
+    } else {
+      this.metadataCache.clear();
+    }
+  }
+
   async getFileMetadata(fileId: string): Promise<drive_v3.Schema$File> {
-    return this.callWithRetry(async () => {
+    if (this.metadataCacheTtlMs > 0) {
+      const cached = this.metadataCache.get(fileId);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+      }
+    }
+
+    const data = await this.callWithRetry(async () => {
       const drive = await this.getService();
       const res = await drive.files.get({
         fileId,
@@ -284,6 +547,14 @@ export class GoogleDriveService {
       });
       return res.data;
     });
+
+    if (this.metadataCacheTtlMs > 0) {
+      this.metadataCache.set(fileId, {
+        data,
+        expiresAt: Date.now() + this.metadataCacheTtlMs,
+      });
+    }
+    return data;
   }
 
   async getFileStream(fileId: string, rangeHeader?: string): Promise<Readable> {
@@ -379,6 +650,312 @@ export class GoogleDriveService {
     await pipeline(stream, res);
   }
 
+  async serveHybrid(
+    driveFileId: string,
+    localPath: string | null | undefined,
+    req: IncomingMessage,
+    res: ServerResponse,
+    options: ServeFileOptions = {}
+  ): Promise<void> {
+    if (!localPath || !fs.existsSync(localPath) || !fs.statSync(localPath).isFile()) {
+      await this.serveFile(driveFileId, req, res, options);
+      return;
+    }
+
+    const { download = false, blockDirectVisit = false } = options;
+    if (blockDirectVisit && req.headers['sec-fetch-dest'] !== 'image') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '0',
+      });
+      res.end();
+      return;
+    }
+
+    const md5 = await computeFileMd5(localPath);
+    const etag = `"${md5}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: etag });
+      res.end();
+      return;
+    }
+
+    const stat = fs.statSync(localPath);
+    const totalSize = stat.size;
+    const mimeType = guessMimeType(localPath);
+    const fileName = path.basename(localPath);
+    const disposition = download ? 'attachment' : 'inline';
+    const isSigned = (req.url ?? '').includes('token=') || (req.url ?? '').includes('sig=');
+    const cacheControl = isSigned ? 'private, max-age=60' : 'public, max-age=86400';
+    const rangeHeader = !download && typeof req.headers.range === 'string' ? req.headers.range : undefined;
+
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+        res.end();
+        return;
+      }
+
+      let start: number;
+      let end: number;
+      if (match[1] === '' && match[2] !== '') {
+        const suffixLen = Number(match[2]);
+        start = Math.max(0, totalSize - suffixLen);
+        end = totalSize - 1;
+      } else {
+        start = match[1] ? Number(match[1]) : 0;
+        end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+      }
+
+      if (totalSize === 0 || start < 0 || start > end || start >= totalSize) {
+        res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+        res.end();
+        return;
+      }
+
+      const chunkLength = end - start + 1;
+      res.writeHead(206, {
+        'Content-Type': mimeType,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Content-Length': String(chunkLength),
+        'Cache-Control': cacheControl,
+        'Content-Disposition': `${disposition}; filename="${fileName}"`,
+        ETag: etag,
+      });
+      await pipeline(fs.createReadStream(localPath, { start, end }), res);
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': mimeType,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(totalSize),
+      'Cache-Control': cacheControl,
+      'Content-Disposition': `${disposition}; filename="${fileName}"`,
+      ETag: etag,
+    });
+    await pipeline(fs.createReadStream(localPath), res);
+  }
+
+  async syncDirectory(
+    localDir: string,
+    remoteFolder: string,
+    options?: {
+      pruneVerified?: boolean;
+      onFileSynced?: (localPath: string, driveFile: drive_v3.Schema$File) => void;
+    }
+  ): Promise<{ synced: number; pruned: number; failed: string[] }> {
+    if (!fs.existsSync(localDir) || !fs.statSync(localDir).isDirectory()) {
+      throw new Error(`Directory not found: ${localDir}`);
+    }
+
+    const filesToSync: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(fullPath);
+        } else if (entry.isFile()) {
+          filesToSync.push(fullPath);
+        }
+      }
+    };
+    walk(localDir);
+
+    let synced = 0;
+    let pruned = 0;
+    const failed: string[] = [];
+    const baseRemote = remoteFolder.replace(/\/+$/, '');
+
+    for (const filePath of filesToSync) {
+      try {
+        const relDir = path.relative(localDir, path.dirname(filePath));
+        const subParts = relDir && relDir !== '.' ? relDir.split(path.sep).filter(Boolean) : [];
+        const targetFolder = [baseRemote, ...subParts].filter(Boolean).join('/');
+
+        const driveFile = await this.uploadFile(
+          filePath,
+          targetFolder,
+          true,
+          path.basename(filePath),
+          { deduplicate: true }
+        );
+        synced += 1;
+
+        if (options?.pruneVerified) {
+          const localMd5 = await computeFileMd5(filePath);
+          let remoteMd5 = driveFile.md5Checksum;
+          if (!remoteMd5 && driveFile.id) {
+            const meta = await this.getFileMetadata(driveFile.id);
+            remoteMd5 = meta.md5Checksum;
+          }
+          if (remoteMd5 && remoteMd5.toLowerCase() === localMd5.toLowerCase()) {
+            fs.unlinkSync(filePath);
+            pruned += 1;
+          }
+        }
+
+        options?.onFileSynced?.(filePath, driveFile);
+      } catch {
+        failed.push(filePath);
+      }
+    }
+
+    return { synced, pruned, failed };
+  }
+
+  async uploadFromUrl(
+    url: string,
+    folderName: string,
+    makePublic = true,
+    fileName?: string
+  ): Promise<drive_v3.Schema$File> {
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`Failed to fetch URL (${response.status} ${response.statusText}): ${url}`);
+    }
+
+    let resolvedName = fileName;
+    if (!resolvedName) {
+      try {
+        const urlPath = new URL(url).pathname;
+        resolvedName = path.basename(urlPath) || 'download.bin';
+      } catch {
+        resolvedName = 'download.bin';
+      }
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdrive-url-'));
+    const tmpFile = path.join(tmpDir, path.basename(resolvedName) || 'download.bin');
+    try {
+      const arrayBuf = await response.arrayBuffer();
+      fs.writeFileSync(tmpFile, Buffer.from(arrayBuf));
+      return await this.uploadFile(tmpFile, folderName, makePublic, resolvedName);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  async exportFile(fileId: string, exportMimeType: string, destPath?: string): Promise<Buffer> {
+    const buf = await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.files.export(
+        { fileId, mimeType: exportMimeType },
+        { responseType: 'arraybuffer' }
+      );
+      const data = res.data as unknown;
+      if (Buffer.isBuffer(data)) return data;
+      if (data instanceof ArrayBuffer) return Buffer.from(data);
+      if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      if (typeof data === 'string') return Buffer.from(data, 'utf-8');
+      return Buffer.from(data as ArrayBuffer);
+    });
+
+    if (destPath) {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, buf);
+    }
+    return buf;
+  }
+
+  async createZipFromDriveFiles(fileIds: string[], destZipPath: string): Promise<string> {
+    const usedNames = new Set<string>();
+    const entries: Array<{ name: string; data: Buffer }> = [];
+
+    for (const fileId of fileIds) {
+      const meta = await this.getFileMetadata(fileId);
+      const rawName = path.basename(meta.name ?? `${fileId}.bin`) || `${fileId}.bin`;
+      let entryName = rawName;
+      let counter = 1;
+      while (usedNames.has(entryName)) {
+        const ext = path.extname(rawName);
+        const base = path.basename(rawName, ext);
+        entryName = `${base}_${counter}${ext}`;
+        counter += 1;
+      }
+      usedNames.add(entryName);
+
+      const stream = await this.getFileStream(fileId);
+      const data = await streamToBuffer(stream);
+      entries.push({ name: entryName, data });
+    }
+
+    const zipBuffer = buildZipArchive(entries);
+    fs.mkdirSync(path.dirname(destZipPath), { recursive: true });
+    fs.writeFileSync(destZipPath, zipBuffer);
+    return destZipPath;
+  }
+
+  async serveOptimizedImage(
+    fileId: string,
+    res: ServerResponse,
+    options?: { width?: number; quality?: number; format?: 'webp' | 'jpeg' | 'png' }
+  ): Promise<void> {
+    const meta = await this.getFileMetadata(fileId);
+    const mimeType = meta.mimeType ?? 'application/octet-stream';
+    const isImage = mimeType.startsWith('image/') && mimeType !== 'image/svg+xml';
+
+    if (isImage) {
+      try {
+        const sharpModuleName = 'sharp';
+        const sharpMod = (await import(sharpModuleName)) as {
+          default?: (input: Buffer) => {
+            resize: (width: number) => unknown;
+            webp: (opts: { quality: number }) => unknown;
+            jpeg: (opts: { quality: number }) => unknown;
+            png: (opts: { quality: number }) => unknown;
+            toBuffer: () => Promise<Buffer>;
+          };
+        };
+        const sharpFn = sharpMod.default ?? (sharpMod as unknown as typeof sharpMod.default);
+        if (typeof sharpFn === 'function') {
+          const stream = await this.getFileStream(fileId);
+          const inputBuf = await streamToBuffer(stream);
+          let img = sharpFn(inputBuf) as unknown as {
+            resize: (width: number) => typeof img;
+            webp: (opts: { quality: number }) => typeof img;
+            jpeg: (opts: { quality: number }) => typeof img;
+            png: (opts: { quality: number }) => typeof img;
+            toBuffer: () => Promise<Buffer>;
+          };
+          if (options?.width) {
+            img = img.resize(options.width);
+          }
+          const format = options?.format ?? 'webp';
+          const quality = options?.quality ?? 80;
+          img = img[format]({ quality });
+          const outBuf = await img.toBuffer();
+
+          res.writeHead(200, {
+            'Content-Type': `image/${format}`,
+            'Content-Length': String(outBuf.length),
+            'Cache-Control': 'public, max-age=86400',
+          });
+          res.end(outBuf);
+          return;
+        }
+      } catch {
+        // sharp not installed or image processing failed; fall back to original bytes
+      }
+    }
+
+    const stream = await this.getFileStream(fileId);
+    const headers: Record<string, string> = {
+      'Content-Type': mimeType,
+      'Cache-Control': 'public, max-age=86400',
+    };
+    if (meta.size) {
+      headers['Content-Length'] = String(meta.size);
+    }
+    if (meta.md5Checksum) {
+      headers['ETag'] = `"${meta.md5Checksum}"`;
+    }
+    res.writeHead(200, headers);
+    await pipeline(stream, res);
+  }
+
   async serveThumbnail(fileId: string, res: ServerResponse, width = 400): Promise<void> {
     const meta = await this.getFileMetadata(fileId);
     if (!meta.thumbnailLink) {
@@ -388,7 +965,11 @@ export class GoogleDriveService {
     }
     await this.getService();
     const thumbUrl = meta.thumbnailLink.replace(/=s\d+/, `=s${Math.max(64, width)}`);
-    const resp = await this.oauth2Client!.request<Readable>({
+    const requester = this.oauth2Client ?? (await this.googleAuth?.getClient());
+    if (!requester) {
+      throw new Error('Google Drive Auth Required: No active auth client.');
+    }
+    const resp = await requester.request<Readable>({
       url: thumbUrl,
       responseType: 'stream',
     });
@@ -405,18 +986,66 @@ export class GoogleDriveService {
   }
 
   async listFiles(folderName: string, pageSize = 50): Promise<drive_v3.Schema$File[]> {
+    const { files } = await this.listFilesPaginated(folderName, pageSize);
+    return files;
+  }
+
+  async listFilesPaginated(
+    folderName: string,
+    pageSize = 50,
+    pageToken?: string
+  ): Promise<PaginatedFilesResult> {
     return this.callWithRetry(async () => {
       const drive = await this.getService();
       const folderId = await this.getOrCreateFolderPath(folderName);
       const res = await drive.files.list({
         q: `'${folderId}' in parents and trashed = false`,
         pageSize,
-        fields: 'files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
+        ...(pageToken ? { pageToken } : {}),
+        fields: 'nextPageToken, files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
         orderBy: 'createdTime desc',
         supportsAllDrives: true,
         includeItemsFromAllDrives: true,
       });
-      return res.data.files ?? [];
+      return {
+        files: res.data.files ?? [],
+        nextPageToken: res.data.nextPageToken ?? undefined,
+      };
+    });
+  }
+
+  async searchFiles(
+    query: string,
+    pageSize = 20,
+    pageToken?: string
+  ): Promise<PaginatedFilesResult> {
+    return this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.files.list({
+        q: query,
+        pageSize,
+        ...(pageToken ? { pageToken } : {}),
+        fields: 'nextPageToken, files(id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime, parents)',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+      return {
+        files: res.data.files ?? [],
+        nextPageToken: res.data.nextPageToken ?? undefined,
+      };
+    });
+  }
+
+  async getStorageQuota(): Promise<StorageQuota> {
+    return this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.about.get({ fields: 'storageQuota' });
+      const quota = res.data.storageQuota ?? {};
+      const limit = Number(quota.limit ?? 0);
+      const usage = Number(quota.usage ?? 0);
+      const usageInDrive = Number(quota.usageInDrive ?? 0);
+      const freeBytes = limit > 0 ? Math.max(0, limit - usage) : 0;
+      return { limit, usage, usageInDrive, freeBytes };
     });
   }
 

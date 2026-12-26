@@ -1,6 +1,6 @@
 {
-  "name": "open-gdrive-uploader",
-  "version": "1.0.0",
+  "name": "open-google-drive-uploader",
+  "version": "1.2.0",
   "description": "A robust, self-healing Google Drive Uploader for Node.js/TypeScript with automatic token refresh, nested folders, alt=media streaming, and clean-URL serving.",
   "type": "module",
   "main": "./dist/index.cjs",

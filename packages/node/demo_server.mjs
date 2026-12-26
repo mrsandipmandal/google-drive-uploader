@@ -53,8 +53,33 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/') {
       const msg = url.searchParams.get('msg');
-      const err = url.searchParams.get('err');
+      let err = url.searchParams.get('err');
+      const searchQ = (url.searchParams.get('q') ?? '').trim();
       const expMin = Math.max(1, Number.parseInt(url.searchParams.get('exp') ?? '10', 10) || 10);
+
+      let quotaHtml = '';
+      let searchHtml = '';
+      try {
+        const quota = await drive.getStorageQuota();
+        const usedGb = (quota.usage / (1024 ** 3)).toFixed(2);
+        const limitGb = quota.limit > 0 ? `${(quota.limit / (1024 ** 3)).toFixed(2)} GB` : 'Unlimited';
+        const freeGb = (quota.freeBytes / (1024 ** 3)).toFixed(2);
+        quotaHtml = `<span style="font-size:13px;color:#4b5563">Drive Storage: <strong>${usedGb} GB</strong> / ${limitGb} (Free: <strong>${freeGb} GB</strong>)</span>`;
+
+        if (searchQ) {
+          const searchRes = await drive.searchFiles(searchQ, 15);
+          if (!searchRes.files.length) {
+            searchHtml = `<div style="margin-top:10px;font-size:13px"><em>No files matched "${esc(searchQ)}".</em></div>`;
+          } else {
+            searchHtml = `<div style="margin-top:10px;font-size:13px">${searchRes.files.map((f) =>
+              `<div style="padding:6px 0;border-top:1px solid #f3f4f6"><strong>${esc(f.name ?? '')}</strong> (<code>${esc(f.id ?? '')}</code>, ${esc(f.mimeType ?? 'unknown')})</div>`
+            ).join('')}</div>`;
+          }
+        }
+      } catch (e) {
+        if (!err) err = e instanceof Error ? e.message : String(e);
+      }
+
       const banner = [
         msg ? `<div class="alert alert-success">${esc(msg)}</div>` : '',
         err ? `<div class="alert alert-error">${esc(err)}</div>` : '',
@@ -66,6 +91,7 @@ const server = http.createServer(async (req, res) => {
         .map(([pid, entry]) => {
           const fid = typeof entry === 'object' ? entry.file_id : entry;
           const isPublic = typeof entry === 'object' ? Boolean(entry.public) : false;
+          const isTrashed = typeof entry === 'object' ? Boolean(entry.trashed) : false;
           const mime = (typeof entry === 'object' && entry.mime) ? entry.mime : 'image/jpeg';
           const ext = (typeof entry === 'object' && entry.ext) ? entry.ext : 'jpg';
           const rawUrl = `/image/${esc(pid)}.${esc(ext)}`;
@@ -87,6 +113,10 @@ const server = http.createServer(async (req, res) => {
                  <input type="hidden" name="public_id" value="${esc(pid)}">
                  <button class="btn" type="submit">Make Public</button>
                </form>`;
+
+          const trashBtn = isTrashed
+            ? `<form method="post" action="/action" style="margin:0"><input type="hidden" name="action" value="restore"><input type="hidden" name="file_id" value="${esc(fid)}"><input type="hidden" name="public_id" value="${esc(pid)}"><button class="btn" type="submit">Restore</button></form>`
+            : `<form method="post" action="/action" style="margin:0"><input type="hidden" name="action" value="trash"><input type="hidden" name="file_id" value="${esc(fid)}"><input type="hidden" name="public_id" value="${esc(pid)}"><button class="btn btn-secondary" type="submit">Trash</button></form>`;
 
           let mediaHtml = '';
           if (mime.startsWith('video/')) {
@@ -120,7 +150,14 @@ const server = http.createServer(async (req, res) => {
                 <button class="btn btn-secondary" type="submit">Rename</button>
               </form>
               ${makePublicBtn}
-              <form method="post" action="/action" style="margin:0" onsubmit="return confirm('Delete from Google Drive?')">
+              <form method="post" action="/action" class="row" style="margin:0">
+                <input type="hidden" name="action" value="move">
+                <input type="hidden" name="file_id" value="${esc(fid)}">
+                <input type="text" name="target_folder" placeholder="Move to folder" style="width:130px" required>
+                <button class="btn btn-secondary" type="submit">Move</button>
+              </form>
+              ${trashBtn}
+              <form method="post" action="/action" style="margin:0" onsubmit="return confirm('Delete permanently from Google Drive?')">
                 <input type="hidden" name="action" value="delete">
                 <input type="hidden" name="file_id" value="${esc(fid)}">
                 <input type="hidden" name="public_id" value="${esc(pid)}">
@@ -137,7 +174,7 @@ const server = http.createServer(async (req, res) => {
 <style>
 body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 16px;background:#f9fafb;color:#1f2937}
 .card{border:1px solid #e5e7eb;border-radius:10px;padding:20px;margin-bottom:20px;background:#fff}
-.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px}
+.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;text-decoration:none}
 .btn-secondary{background:#4b5563}.btn-danger{background:#dc2626}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
 .item{border-top:1px solid #e5e7eb;padding:14px 0}.item:first-child{border-top:0}
@@ -149,17 +186,37 @@ input[type=text],input[type=file]{padding:6px 10px;border:1px solid #d1d5db;bord
 .alert-error{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
 code{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}
 </style></head><body>
-<h2>Node.js Package Demo (<code>open-gdrive-uploader</code>)</h2>
+<h2>Node.js Package Demo (<code>open-google-drive-uploader</code>)</h2>
 ${banner}
 <div class="card">
-  <h3>Upload Image / File</h3>
+  <div class="row" style="justify-content:space-between;margin-top:0">
+    ${quotaHtml}
+    <form method="post" action="/action" style="margin:0">
+      <input type="hidden" name="action" value="clear_cache">
+      <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
+    </form>
+  </div>
+</div>
+<div class="card">
+  <h3>Upload Image / Video / PDF</h3>
   <div class="row">
     <input id="fileInput" type="file" required>
     <input id="folderInput" type="text" value="MaskedImages" placeholder="Folder (e.g. App/Images)">
-    <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public on Drive</label>
+    <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public</label>
+    <label style="font-size:13px"><input id="dedupInput" type="checkbox" checked> MD5 Dedup</label>
     <button class="btn" onclick="upload()">Upload &amp; Mask (Node.js)</button>
   </div>
   <p id="status" style="margin-top:10px;font-size:13px;color:#4b5563"></p>
+</div>
+<div class="card">
+  <h3>Search Files on Google Drive</h3>
+  <form method="get" class="row" style="margin-top:0">
+    <input type="text" name="q" value="${esc(searchQ)}" placeholder="Search filename on Drive..." style="flex:1;min-width:220px">
+    <input type="hidden" name="exp" value="${expMin}">
+    <button class="btn" type="submit">Search</button>
+    ${searchQ ? `<a class="btn btn-secondary" href="/?exp=${expMin}">Reset</a>` : ''}
+  </form>
+  ${searchHtml}
 </div>
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
@@ -178,8 +235,9 @@ async function upload() {
   if (!f) return alert('Select a file first');
   const folder = document.getElementById('folderInput').value || 'MaskedImages';
   const pub = document.getElementById('publicInput').checked ? '1' : '0';
+  const dedup = document.getElementById('dedupInput').checked ? '1' : '0';
   document.getElementById('status').textContent = 'Uploading...';
-  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub, { method: 'POST', body: f });
+  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup, { method: 'POST', body: f });
   const data = await res.json();
   if (data.error) { document.getElementById('status').textContent = 'Error: ' + data.error; return; }
   location.href = '/?msg=' + encodeURIComponent('Uploaded via Node.js!');
@@ -252,10 +310,34 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
           await drive.setPublicPermissions(fileId);
           const items = loadMap();
           if (publicId && items[publicId]) {
-            items[publicId] = { file_id: fileId, public: true };
+            const existing = typeof items[publicId] === 'object' ? items[publicId] : {};
+            items[publicId] = { ...existing, file_id: fileId, public: true };
             saveMap(items);
           }
           redirectHome(res, { msg: `File ${fileId} is now public on Google Drive.` });
+        } else if (action === 'move' && fileId && (form.get('target_folder') ?? '').trim()) {
+          const target = form.get('target_folder').trim();
+          await drive.moveFile(fileId, target);
+          redirectHome(res, { msg: `Moved ${fileId} to '${target}'.` });
+        } else if (action === 'trash' && fileId) {
+          await drive.trashFile(fileId);
+          const items = loadMap();
+          if (publicId && typeof items[publicId] === 'object') {
+            items[publicId].trashed = true;
+            saveMap(items);
+          }
+          redirectHome(res, { msg: `Moved ${fileId} to Trash.` });
+        } else if (action === 'restore' && fileId) {
+          await drive.restoreFile(fileId);
+          const items = loadMap();
+          if (publicId && typeof items[publicId] === 'object') {
+            delete items[publicId].trashed;
+            saveMap(items);
+          }
+          redirectHome(res, { msg: `Restored ${fileId} from Trash.` });
+        } else if (action === 'clear_cache') {
+          drive.clearMetadataCache();
+          redirectHome(res, { msg: 'Metadata cache cleared.' });
         } else if (action === 'delete' && fileId) {
           let alreadyGone = false;
           try {
@@ -292,6 +374,7 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
       const origName = path.basename(url.searchParams.get('name') ?? 'upload.jpg');
       const folder = (url.searchParams.get('folder') ?? 'MaskedImages').trim() || 'MaskedImages';
       const makePublic = url.searchParams.get('public') === '1';
+      const dedup = url.searchParams.get('dedup') === '1';
       const ext = path.extname(origName) || '.jpg';
       const tmpPath = path.join(os.tmpdir(), `gdrive_node_${Date.now()}${ext}`);
       await pipeline(req, fs.createWriteStream(tmpPath));
@@ -305,7 +388,7 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
           finalExt = '.webm';
           finalName = `${path.parse(origName).name}.webm`;
         }
-        const uploaded = await drive.uploadFile(uploadPath, folder, makePublic, finalName);
+        const uploaded = await drive.uploadFile(uploadPath, folder, makePublic, finalName, { deduplicate: dedup });
         const pid = String(Math.floor(100000000000000 + Math.random() * 899999999999999));
         const items = loadMap();
         items[pid] = {

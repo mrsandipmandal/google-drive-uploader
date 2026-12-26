@@ -166,6 +166,7 @@ HTML;
             $origName = basename($_POST['file_name'] ?? 'file.bin');
             $folder = trim($_POST['folder'] ?? 'MaskedImages') ?: 'MaskedImages';
             $makePublic = ($_POST['make_public'] ?? '0') === '1';
+            $deduplicate = ($_POST['deduplicate'] ?? '0') === '1';
 
             if ($uploadId === '' || $totalChunks < 1) {
                 http_response_code(400);
@@ -200,7 +201,7 @@ HTML;
                     $ext = 'webm';
                     $origName = pathinfo($origName, PATHINFO_FILENAME) . '.webm';
                 }
-                $file = $drive->uploadFile($convertedPath, $folder, $makePublic, $origName);
+                $file = $drive->uploadFile($convertedPath, $folder, $makePublic, $origName, null, $deduplicate);
 
                 $publicId = (string) random_int(100000000000000, 999999999999999);
                 $map = loadMap($mapPath);
@@ -252,14 +253,61 @@ HTML;
                 $drive->setPublicPermissions($fileId);
                 $map = loadMap($mapPath);
                 if ($publicId !== '' && isset($map[$publicId])) {
-                    $map[$publicId] = [
+                    $existing = is_array($map[$publicId]) ? $map[$publicId] : [];
+                    $map[$publicId] = array_merge($existing, [
                         'file_id' => $fileId,
                         'public' => true,
-                    ];
+                    ]);
                     saveMap($mapPath, $map);
                 }
                 $success = "File {$fileId} is now public on Google Drive.";
             }
+        }
+
+        // Move file to another folder
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'move') {
+            $fileId = trim($_POST['file_id'] ?? '');
+            $targetFolder = trim($_POST['target_folder'] ?? '');
+            if ($fileId !== '' && $targetFolder !== '') {
+                $drive->moveFile($fileId, $targetFolder);
+                $success = "Moved file {$fileId} to '{$targetFolder}'.";
+            }
+        }
+
+        // Trash file (soft delete)
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'trash') {
+            $fileId = trim($_POST['file_id'] ?? '');
+            $publicId = trim($_POST['public_id'] ?? '');
+            if ($fileId !== '') {
+                $drive->trashFile($fileId);
+                $map = loadMap($mapPath);
+                if ($publicId !== '' && is_array($map[$publicId] ?? null)) {
+                    $map[$publicId]['trashed'] = true;
+                    saveMap($mapPath, $map);
+                }
+                $success = "Moved {$fileId} to Google Drive Trash.";
+            }
+        }
+
+        // Restore file from Trash
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'restore') {
+            $fileId = trim($_POST['file_id'] ?? '');
+            $publicId = trim($_POST['public_id'] ?? '');
+            if ($fileId !== '') {
+                $drive->restoreFile($fileId);
+                $map = loadMap($mapPath);
+                if ($publicId !== '' && is_array($map[$publicId] ?? null)) {
+                    unset($map[$publicId]['trashed']);
+                    saveMap($mapPath, $map);
+                }
+                $success = "Restored {$fileId} from Google Drive Trash.";
+            }
+        }
+
+        // Clear metadata cache
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'clear_cache') {
+            $drive->clearMetadataCache();
+            $success = 'Metadata cache cleared.';
         }
 
         // Delete file
@@ -300,6 +348,19 @@ if ($drive && file_exists($tokenPath)) {
 
 $authUrl = ($drive && !$isConnected) ? $drive->getAuthUrl($redirectUri) : '';
 $savedImages = loadMap($mapPath);
+$quota = null;
+$searchQuery = trim($_GET['q'] ?? '');
+$searchResults = null;
+if ($drive && $isConnected) {
+    try {
+        $quota = $drive->getStorageQuota();
+        if ($searchQuery !== '') {
+            $searchResults = $drive->searchFiles($searchQuery, 15);
+        }
+    } catch (Exception $e) {
+        $error = $error ?: $e->getMessage();
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -339,10 +400,21 @@ $savedImages = loadMap($mapPath);
     <?php endif; ?>
 
     <div class="card">
-        <h3>1. OAuth2 Connection</h3>
+        <h3>1. OAuth2 / Service Account &amp; Storage Quota</h3>
         <?php if ($isConnected): ?>
             <div class="row">
                 <span>Status: <strong>Connected</strong> (<code><?= htmlspecialchars(basename($tokenPath)) ?></code>)</span>
+                <?php if ($quota): ?>
+                    <span style="font-size:13px;color:#4b5563;">
+                        Drive Storage: <strong><?= round($quota['usage'] / (1024 ** 3), 2) ?> GB</strong>
+                        / <?= $quota['limit'] > 0 ? round($quota['limit'] / (1024 ** 3), 2) . ' GB' : 'Unlimited' ?>
+                        (Free: <strong><?= round($quota['freeBytes'] / (1024 ** 3), 2) ?> GB</strong>)
+                    </span>
+                <?php endif; ?>
+                <form method="post" style="margin:0;">
+                    <input type="hidden" name="action" value="clear_cache">
+                    <button class="btn btn-secondary" type="submit">Clear Cache</button>
+                </form>
                 <form method="post" style="margin:0;">
                     <input type="hidden" name="action" value="disconnect">
                     <button class="btn btn-secondary" type="submit">Disconnect</button>
@@ -370,6 +442,9 @@ $savedImages = loadMap($mapPath);
                 <label style="font-size:13px;">
                     <input id="publicInput" type="checkbox" value="1"> Make Public on Drive
                 </label>
+                <label style="font-size:13px;">
+                    <input id="dedupInput" type="checkbox" value="1" checked> MD5 Dedup (Skip Duplicate)
+                </label>
                 <button id="uploadBtn" class="btn" type="submit">Upload &amp; Mask</button>
             </div>
         </form>
@@ -393,6 +468,7 @@ $savedImages = loadMap($mapPath);
             const uploadId = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
             const folder = document.getElementById('folderInput').value || 'MaskedImages';
             const makePublic = document.getElementById('publicInput').checked ? '1' : '0';
+            const dedup = document.getElementById('dedupInput').checked ? '1' : '0';
 
             try {
                 let finalData = null;
@@ -407,6 +483,7 @@ $savedImages = loadMap($mapPath);
                     fd.append('file_name', file.name);
                     fd.append('folder', folder);
                     fd.append('make_public', makePublic);
+                    fd.append('deduplicate', dedup);
                     fd.append('chunk', blob, file.name);
 
                     const res = await fetch(window.location.href, { method: 'POST', body: fd });
@@ -425,6 +502,32 @@ $savedImages = loadMap($mapPath);
             }
         });
         </script>
+    </div>
+
+    <div class="card">
+        <h3>Search Files on Google Drive</h3>
+        <form method="get" class="row" style="margin-top:0;">
+            <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Search filename on Drive..." style="flex:1;min-width:220px;">
+            <input type="hidden" name="exp" value="<?= (int) ($expiryMinutes ?? 10) ?>">
+            <button class="btn" type="submit">Search</button>
+            <?php if ($searchQuery !== ''): ?>
+                <a class="btn btn-secondary" href="?exp=<?= (int) ($expiryMinutes ?? 10) ?>">Reset</a>
+            <?php endif; ?>
+        </form>
+        <?php if ($searchResults !== null): ?>
+            <div style="margin-top:12px;font-size:13px;">
+                <?php if (empty($searchResults['files'])): ?>
+                    <em>No files matched "<?= htmlspecialchars($searchQuery) ?>".</em>
+                <?php else: ?>
+                    <?php foreach ($searchResults['files'] as $sf): ?>
+                        <div style="padding:6px 0;border-top:1px solid #f3f4f6;">
+                            <strong><?= htmlspecialchars($sf->getName()) ?></strong>
+                            (<code><?= htmlspecialchars($sf->getId()) ?></code>, <?= htmlspecialchars($sf->getMimeType() ?: 'unknown') ?>)
+                        </div>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </div>
+        <?php endif; ?>
     </div>
 
     <div class="card">
@@ -500,6 +603,27 @@ $savedImages = loadMap($mapPath);
                             <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">
                             <input type="hidden" name="public_id" value="<?= htmlspecialchars($pid) ?>">
                             <button class="btn" type="submit">Make Public</button>
+                        </form>
+                        <?php endif; ?>
+                        <form method="post" class="row" style="margin:0;">
+                            <input type="hidden" name="action" value="move">
+                            <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">
+                            <input type="text" name="target_folder" placeholder="Move to folder" style="width:130px;" required>
+                            <button class="btn btn-secondary" type="submit">Move</button>
+                        </form>
+                        <?php if (!empty($entry['trashed'])): ?>
+                        <form method="post" style="margin:0;">
+                            <input type="hidden" name="action" value="restore">
+                            <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">
+                            <input type="hidden" name="public_id" value="<?= htmlspecialchars($pid) ?>">
+                            <button class="btn" type="submit">Restore</button>
+                        </form>
+                        <?php else: ?>
+                        <form method="post" style="margin:0;">
+                            <input type="hidden" name="action" value="trash">
+                            <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">
+                            <input type="hidden" name="public_id" value="<?= htmlspecialchars($pid) ?>">
+                            <button class="btn btn-secondary" type="submit">Trash</button>
                         </form>
                         <?php endif; ?>
                         <form method="post" style="margin:0;" onsubmit="return confirm('Delete this file from Google Drive?');">

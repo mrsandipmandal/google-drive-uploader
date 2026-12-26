@@ -6,7 +6,7 @@ import random
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from open_gdrive import GoogleDriveService
 
@@ -45,13 +45,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _redirect_home(self, msg: str = "", err: str = "") -> None:
-        q = ""
-        if msg:
-            from urllib.parse import quote
-            q = "?msg=" + quote(msg)
-        elif err:
-            from urllib.parse import quote
-            q = "?err=" + quote(err)
+        q = "?msg=" + quote(msg) if msg else ("?err=" + quote(err) if err else "")
         self.send_response(303)
         self.send_header("Location", "/" + q)
         self.end_headers()
@@ -63,10 +57,35 @@ class DemoHandler(BaseHTTPRequestHandler):
         if parsed.path == "/":
             msg = html.escape(qs.get("msg", [""])[0])
             err = html.escape(qs.get("err", [""])[0])
+            search_q = qs.get("q", [""])[0].strip()
             try:
                 exp_min = max(1, int(qs.get("exp", ["10"])[0]))
             except ValueError:
                 exp_min = 10
+
+            quota_html = ""
+            search_html = ""
+            try:
+                quota = drive.get_storage_quota()
+                used_gb = round(quota["usage"] / (1024 ** 3), 2)
+                limit_gb = f"{round(quota['limit'] / (1024 ** 3), 2)} GB" if quota["limit"] > 0 else "Unlimited"
+                free_gb = round(quota["freeBytes"] / (1024 ** 3), 2)
+                quota_html = f'<span style="font-size:13px;color:#4b5563">Drive Storage: <strong>{used_gb} GB</strong> / {limit_gb} (Free: <strong>{free_gb} GB</strong>)</span>'
+                if search_q:
+                    res = drive.search_files(search_q, page_size=15)
+                    files = res.get("files", [])
+                    if not files:
+                        search_html = f'<div style="margin-top:10px;font-size:13px"><em>No files matched "{html.escape(search_q)}".</em></div>'
+                    else:
+                        rows = "".join(
+                            f'<div style="padding:6px 0;border-top:1px solid #f3f4f6"><strong>{html.escape(f.get("name", ""))}</strong> (<code>{html.escape(f.get("id", ""))}</code>, {html.escape(f.get("mimeType", "unknown"))})</div>'
+                            for f in files
+                        )
+                        search_html = f'<div style="margin-top:10px;font-size:13px">{rows}</div>'
+            except Exception as exc:
+                if not err:
+                    err = html.escape(str(exc))
+
             banner = ""
             if msg:
                 banner += f'<div class="alert alert-success">{msg}</div>'
@@ -78,6 +97,7 @@ class DemoHandler(BaseHTTPRequestHandler):
             for pid, entry in reversed(list(items.items())):
                 fid = entry.get("file_id", "") if isinstance(entry, dict) else str(entry)
                 is_public = bool(entry.get("public")) if isinstance(entry, dict) else False
+                is_trashed = bool(entry.get("trashed")) if isinstance(entry, dict) else False
                 mime = entry.get("mime", "image/jpeg") if isinstance(entry, dict) else "image/jpeg"
                 ext = entry.get("ext", "jpg") if isinstance(entry, dict) else "jpg"
                 raw_url = f"/image/{html.escape(pid)}.{html.escape(ext)}"
@@ -101,6 +121,12 @@ class DemoHandler(BaseHTTPRequestHandler):
                     f'<input type="hidden" name="file_id" value="{html.escape(fid)}">'
                     f'<input type="hidden" name="public_id" value="{html.escape(pid)}">'
                     f'<button class="btn" type="submit">Make Public</button></form>'
+                )
+
+                trash_btn = (
+                    f'<form method="post" action="/action" style="margin:0"><input type="hidden" name="action" value="restore"><input type="hidden" name="file_id" value="{html.escape(fid)}"><input type="hidden" name="public_id" value="{html.escape(pid)}"><button class="btn" type="submit">Restore</button></form>'
+                    if is_trashed
+                    else f'<form method="post" action="/action" style="margin:0"><input type="hidden" name="action" value="trash"><input type="hidden" name="file_id" value="{html.escape(fid)}"><input type="hidden" name="public_id" value="{html.escape(pid)}"><button class="btn btn-secondary" type="submit">Trash</button></form>'
                 )
 
                 if mime.startswith("video/"):
@@ -137,7 +163,13 @@ class DemoHandler(BaseHTTPRequestHandler):
                     f'<input type="text" name="new_name" placeholder="New filename" required>'
                     f'<button class="btn btn-secondary" type="submit">Rename</button></form>'
                     f'{make_public_btn}'
-                    f'<form method="post" action="/action" style="margin:0" onsubmit="return confirm(\'Delete from Google Drive?\')">'
+                    f'<form method="post" action="/action" class="row" style="margin:0">'
+                    f'<input type="hidden" name="action" value="move">'
+                    f'<input type="hidden" name="file_id" value="{html.escape(fid)}">'
+                    f'<input type="text" name="target_folder" placeholder="Move to folder" style="width:130px" required>'
+                    f'<button class="btn btn-secondary" type="submit">Move</button></form>'
+                    f'{trash_btn}'
+                    f'<form method="post" action="/action" style="margin:0" onsubmit="return confirm(\'Delete permanently from Google Drive?\')">'
                     f'<input type="hidden" name="action" value="delete">'
                     f'<input type="hidden" name="file_id" value="{html.escape(fid)}">'
                     f'<input type="hidden" name="public_id" value="{html.escape(pid)}">'
@@ -150,7 +182,7 @@ class DemoHandler(BaseHTTPRequestHandler):
 <style>
 body{{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 16px;background:#f9fafb;color:#1f2937}}
 .card{{border:1px solid #e5e7eb;border-radius:10px;padding:20px;margin-bottom:20px;background:#fff}}
-.btn{{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px}}
+.btn{{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;text-decoration:none}}
 .btn-secondary{{background:#4b5563}}.btn-danger{{background:#dc2626}}
 .row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}}
 .item{{border-top:1px solid #e5e7eb;padding:14px 0}}.item:first-child{{border-top:0}}
@@ -165,14 +197,34 @@ code{{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}}
 <h2>Python Package Demo (<code>open-google-drive-uploader</code>)</h2>
 {banner}
 <div class="card">
-  <h3>Upload Image / File</h3>
+  <div class="row" style="justify-content:space-between;margin-top:0">
+    {quota_html}
+    <form method="post" action="/action" style="margin:0">
+      <input type="hidden" name="action" value="clear_cache">
+      <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
+    </form>
+  </div>
+</div>
+<div class="card">
+  <h3>Upload Image / Video / PDF</h3>
   <div class="row">
     <input id="fileInput" type="file" required>
     <input id="folderInput" type="text" value="MaskedImages" placeholder="Folder (e.g. App/Images)">
-    <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public on Drive</label>
+    <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public</label>
+    <label style="font-size:13px"><input id="dedupInput" type="checkbox" checked> MD5 Dedup</label>
     <button class="btn" onclick="upload()">Upload &amp; Mask (Python)</button>
   </div>
   <p id="status" style="margin-top:10px;font-size:13px;color:#4b5563"></p>
+</div>
+<div class="card">
+  <h3>Search Files on Google Drive</h3>
+  <form method="get" class="row" style="margin-top:0">
+    <input type="text" name="q" value="{html.escape(search_q)}" placeholder="Search filename on Drive..." style="flex:1;min-width:220px">
+    <input type="hidden" name="exp" value="{exp_min}">
+    <button class="btn" type="submit">Search</button>
+    {f'<a class="btn btn-secondary" href="/?exp={exp_min}">Reset</a>' if search_q else ''}
+  </form>
+  {search_html}
 </div>
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
@@ -191,8 +243,9 @@ async function upload() {{
   if (!f) return alert('Select a file first');
   const folder = document.getElementById('folderInput').value || 'MaskedImages';
   const pub = document.getElementById('publicInput').checked ? '1' : '0';
+  const dedup = document.getElementById('dedupInput').checked ? '1' : '0';
   document.getElementById('status').textContent = 'Uploading...';
-  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub, {{ method: 'POST', body: f }});
+  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup, {{ method: 'POST', body: f }});
   const data = await res.json();
   if (data.error) {{ document.getElementById('status').textContent = 'Error: ' + data.error; return; }}
   location.href = '/?msg=' + encodeURIComponent('Uploaded via Python!');
@@ -299,9 +352,31 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                     drive.set_public_permissions(file_id)
                     items = load_map()
                     if public_id in items:
-                        items[public_id] = {"file_id": file_id, "public": True}
+                        existing = items[public_id] if isinstance(items[public_id], dict) else {}
+                        items[public_id] = {**existing, "file_id": file_id, "public": True}
                         save_map(items)
                     self._redirect_home(msg=f"File {file_id} is now public on Google Drive.")
+                elif action == "move" and file_id and form.get("target_folder", "").strip():
+                    target = form["target_folder"].strip()
+                    drive.move_file(file_id, target)
+                    self._redirect_home(msg=f"Moved {file_id} to '{target}'.")
+                elif action == "trash" and file_id:
+                    drive.trash_file(file_id)
+                    items = load_map()
+                    if public_id in items and isinstance(items[public_id], dict):
+                        items[public_id]["trashed"] = True
+                        save_map(items)
+                    self._redirect_home(msg=f"Moved {file_id} to Trash.")
+                elif action == "restore" and file_id:
+                    drive.restore_file(file_id)
+                    items = load_map()
+                    if public_id in items and isinstance(items[public_id], dict):
+                        items[public_id].pop("trashed", None)
+                        save_map(items)
+                    self._redirect_home(msg=f"Restored {file_id} from Trash.")
+                elif action == "clear_cache":
+                    drive.clear_metadata_cache()
+                    self._redirect_home(msg="Metadata cache cleared.")
                 elif action == "delete" and file_id:
                     already_gone = False
                     try:
@@ -332,6 +407,7 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
             orig_name = os.path.basename(qs.get("name", ["upload.jpg"])[0])
             folder = qs.get("folder", ["MaskedImages"])[0].strip() or "MaskedImages"
             make_public = qs.get("public", ["0"])[0] == "1"
+            dedup = qs.get("dedup", ["0"])[0] == "1"
             ext = Path(orig_name).suffix or ".jpg"
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
@@ -350,7 +426,9 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                 if converted_path != tmp_path:
                     ext = ".webm"
                     orig_name = Path(orig_name).stem + ".webm"
-                uploaded = drive.upload_file(converted_path, folder, make_public=make_public, file_name=orig_name)
+                uploaded = drive.upload_file(
+                    converted_path, folder, make_public=make_public, file_name=orig_name, deduplicate=dedup
+                )
                 pid = str(random.randint(100000000000000, 999999999999999))
                 items = load_map()
                 items[pid] = {

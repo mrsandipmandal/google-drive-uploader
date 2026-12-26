@@ -22,23 +22,44 @@ class GoogleDriveService
     private $tokenPath;
     private $credentialsPath;
     private $signingSecret;
+    private $isServiceAccount = false;
+    private $metadataCache = [];
+    private $metadataCacheTtl = 300;
 
     /**
-     * @param string      $credentialsPath Path to credentials.json
-     * @param string      $tokenPath       Path to token.json
+     * @param string      $credentialsPath Path to credentials.json (OAuth2 or Service Account)
+     * @param string|null $tokenPath       Path to token.json (optional for Service Account)
      * @param string|null $signingSecret   Optional HMAC signing secret (defaults to GDRIVE_SIGNING_SECRET env)
      */
-    public function __construct(string $credentialsPath, string $tokenPath, ?string $signingSecret = null)
+    public function __construct(string $credentialsPath, ?string $tokenPath = null, ?string $signingSecret = null)
     {
         $this->credentialsPath = $credentialsPath;
         $this->tokenPath = $tokenPath;
         $this->signingSecret = $signingSecret ?? (getenv('GDRIVE_SIGNING_SECRET') ?: '');
 
+        if (file_exists($credentialsPath)) {
+            $creds = json_decode((string) file_get_contents($credentialsPath), true);
+            if (is_array($creds) && ($creds['type'] ?? '') === 'service_account') {
+                $this->isServiceAccount = true;
+            }
+        }
+
         $this->client = new Client();
         $this->client->setAuthConfig($credentialsPath);
         $this->client->addScope(Drive::DRIVE_FILE);
-        $this->client->setAccessType('offline');
-        $this->client->setPrompt('select_account consent'); // Force prompt to ensure refresh token
+
+        if (!$this->isServiceAccount) {
+            $this->client->setAccessType('offline');
+            $this->client->setPrompt('select_account consent'); // Force prompt to ensure refresh token
+        }
+    }
+
+    /**
+     * Whether the configured credentials belong to a Google Service Account.
+     */
+    public function isServiceAccount(): bool
+    {
+        return $this->isServiceAccount;
     }
 
     /**
@@ -53,10 +74,12 @@ class GoogleDriveService
             return $this->service;
         }
 
-        $this->refreshAccessToken(); // Ensure valid token before creating service
-        
-        if (!$this->client->getAccessToken()) {
-            throw new Exception("Google Drive Auth Required: Token file missing or invalid. Please authenticate.");
+        if (!$this->isServiceAccount) {
+            $this->refreshAccessToken(); // Ensure valid token before creating service
+
+            if (!$this->client->getAccessToken()) {
+                throw new Exception("Google Drive Auth Required: Token file missing or invalid. Please authenticate.");
+            }
         }
 
         $this->service = new Drive($this->client);
@@ -107,6 +130,10 @@ class GoogleDriveService
      */
     private function saveToken(array $token): void
     {
+        if ($this->tokenPath === null || $this->tokenPath === '') {
+            throw new Exception("Token path is required to save OAuth2 token.");
+        }
+
         $dir = dirname($this->tokenPath);
         if (!is_dir($dir)) {
             if (!mkdir($dir, 0755, true) && !is_dir($dir)) {
@@ -120,33 +147,36 @@ class GoogleDriveService
 
     /**
      * Upload a file to a specific folder.
-     * 
-     * @param string $filePath Local path to the file
-     * @param string $folderName Name of the folder to upload to (created if not exists)
-     * @param bool $makePublic Whether to make the file public
-     * @param string|null $fileName Custom file name (optional, defaults to basename of path)
-     * @return Drive\DriveFile The uploaded file object
+     *
+     * @param string        $filePath    Local path to the file
+     * @param string        $folderName  Name of the folder to upload to (created if not exists)
+     * @param bool          $makePublic  Whether to make the file public
+     * @param string|null   $fileName    Custom file name (optional, defaults to basename of path)
+     * @param callable|null $onProgress  Optional progress callback: function(int $bytesUploaded, int $totalBytes): void
+     * @param bool          $deduplicate Skip upload and return existing file if MD5 checksum matches in target folder
+     * @return Drive\DriveFile The uploaded (or existing) file object
      */
-    /**
-     * Upload a file to a specific folder.
-     * 
-     * @param string $filePath Local path to the file
-     * @param string $folderName Name of the folder to upload to (created if not exists)
-     * @param bool $makePublic Whether to make the file public
-     * @param string|null $fileName Custom file name (optional, defaults to basename of path)
-     * @return Drive\DriveFile The uploaded file object
-     */
-    public function uploadFile(string $filePath, string $folderName, bool $makePublic = true, ?string $fileName = null): Drive\DriveFile
-    {
-        return $this->callWithRetry(function () use ($filePath, $folderName, $makePublic, $fileName) {
+    public function uploadFile(
+        string $filePath,
+        string $folderName,
+        bool $makePublic = true,
+        ?string $fileName = null,
+        ?callable $onProgress = null,
+        bool $deduplicate = false
+    ): Drive\DriveFile {
+        if ($deduplicate) {
+            $existing = $this->findByMd5($filePath, $folderName);
+            if ($existing !== null) {
+                return $existing;
+            }
+        }
+
+        return $this->callWithRetry(function () use ($filePath, $folderName, $makePublic, $fileName, $onProgress) {
             $service = $this->getService();
-            
-            // Get or create parent folder
-            // $folderId = $this->getOrCreateFolder($folderName); // Closed in favor of nested folder support
 
             // Optimization: Support nested folder paths
             $folderId = $this->getOrCreateFolderPath($folderName);
-            
+
             $fileMetadata = new Drive\DriveFile([
                 'name' => $fileName ?? basename($filePath),
                 'parents' => [$folderId]
@@ -162,12 +192,13 @@ class GoogleDriveService
                 try {
                     $request = $service->files->create($fileMetadata, [
                         'supportsAllDrives' => true,
-                        'fields' => 'id, name, mimeType, size, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
+                        'fields' => 'id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
                     ]);
                     $media = new MediaFileUpload($client, $request, $mimeType, null, true, $chunkSizeBytes);
                     $media->setFileSize($fileSize);
 
                     $status = false;
+                    $uploadedBytes = 0;
                     $handle = fopen($filePath, 'rb');
                     if ($handle === false) {
                         throw new Exception("Unable to open file for upload: {$filePath}");
@@ -179,6 +210,10 @@ class GoogleDriveService
                                 break;
                             }
                             $status = $media->nextChunk($chunk);
+                            $uploadedBytes += strlen($chunk);
+                            if ($onProgress !== null) {
+                                $onProgress($uploadedBytes, (int) $fileSize);
+                            }
                         }
                     } finally {
                         fclose($handle);
@@ -194,8 +229,12 @@ class GoogleDriveService
                     'mimeType' => $mimeType,
                     'uploadType' => 'multipart',
                     'supportsAllDrives' => true,
-                    'fields' => 'id, name, mimeType, size, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
+                    'fields' => 'id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
                 ]);
+                if ($onProgress !== null) {
+                    $total = $fileSize !== false ? (int) $fileSize : strlen((string) $content);
+                    $onProgress($total, $total);
+                }
             }
 
             if ($makePublic) {
@@ -259,6 +298,169 @@ class GoogleDriveService
 
             return $results;
         });
+    }
+
+    /**
+     * Recursively sync a local directory to a Google Drive folder (with deduplication).
+     *
+     * @param string        $localDir      Local directory path
+     * @param string        $remoteFolder  Target Google Drive folder path
+     * @param bool          $pruneVerified Delete local file after verifying remote MD5 matches
+     * @param callable|null $onFileSynced  Optional callback: function(string $localPath, Drive\DriveFile $uploadedFile): void
+     * @return array{synced: int, pruned: int, failed: string[]}
+     * @throws Exception If local directory does not exist
+     */
+    public function syncDirectory(
+        string $localDir,
+        string $remoteFolder,
+        bool $pruneVerified = false,
+        ?callable $onFileSynced = null
+    ): array {
+        if (!is_dir($localDir)) {
+            throw new Exception("Local directory does not exist: {$localDir}");
+        }
+
+        $baseDir = rtrim(realpath($localDir) ?: $localDir, DIRECTORY_SEPARATOR);
+        $remoteBase = trim($remoteFolder, '/');
+        $synced = 0;
+        $pruned = 0;
+        $failed = [];
+
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($baseDir, \FilesystemIterator::SKIP_DOTS)
+        );
+
+        foreach ($iterator as $fileInfo) {
+            if (!$fileInfo->isFile()) {
+                continue;
+            }
+
+            $path = $fileInfo->getPathname();
+            $relative = ltrim(substr($path, strlen($baseDir)), DIRECTORY_SEPARATOR);
+            $subDir = dirname($relative);
+
+            if ($subDir === '.' || $subDir === '') {
+                $targetFolder = $remoteBase;
+            } else {
+                $subDirNorm = str_replace(DIRECTORY_SEPARATOR, '/', $subDir);
+                $targetFolder = ($remoteBase !== '' ? $remoteBase . '/' : '') . trim($subDirNorm, '/');
+            }
+
+            try {
+                $uploadedFile = $this->uploadFile($path, $targetFolder, false, null, null, true);
+                $synced++;
+
+                $localMd5 = md5_file($path);
+                $remoteMd5 = $uploadedFile->getMd5Checksum();
+                if (!$remoteMd5 && $uploadedFile->getId()) {
+                    $remoteMd5 = $this->getFileMetadata($uploadedFile->getId())->getMd5Checksum();
+                }
+
+                if ($pruneVerified && $localMd5 !== false && $remoteMd5 && strcasecmp($localMd5, $remoteMd5) === 0) {
+                    if (@unlink($path)) {
+                        $pruned++;
+                    }
+                }
+
+                if ($onFileSynced !== null) {
+                    $onFileSynced($path, $uploadedFile);
+                }
+            } catch (\Throwable $e) {
+                $failed[] = $path;
+            }
+        }
+
+        return [
+            'synced' => $synced,
+            'pruned' => $pruned,
+            'failed' => $failed,
+        ];
+    }
+
+    /**
+     * Download a remote URL to a temporary file and upload it to Google Drive.
+     *
+     * @param string      $url        Remote HTTP/HTTPS URL
+     * @param string      $folderName Target Google Drive folder path
+     * @param bool        $makePublic Whether to make the uploaded file public
+     * @param string|null $fileName   Optional custom filename (inferred from headers/URL if null)
+     * @return Drive\DriveFile
+     * @throws Exception If download or upload fails
+     */
+    public function uploadFromUrl(
+        string $url,
+        string $folderName,
+        bool $makePublic = true,
+        ?string $fileName = null
+    ): Drive\DriveFile {
+        $tempPath = tempnam(sys_get_temp_dir(), 'gdrive_url_');
+        if ($tempPath === false) {
+            throw new Exception('Unable to create temporary file for URL download.');
+        }
+
+        try {
+            $http = $this->getService()->getClient()->getHttpClient();
+            if (!$http) {
+                $http = new \GuzzleHttp\Client();
+            }
+
+            $response = $http->request('GET', $url, [
+                'sink' => $tempPath,
+                'http_errors' => false,
+            ]);
+
+            if ($response->getStatusCode() >= 400) {
+                throw new Exception("Failed to download URL ({$url}): HTTP " . $response->getStatusCode());
+            }
+
+            $resolvedName = $fileName;
+            if ($resolvedName === null || $resolvedName === '') {
+                $disposition = $response->getHeaderLine('Content-Disposition');
+                if ($disposition !== '') {
+                    if (preg_match("/filename\\*=UTF-8''([^;\\s]+)/i", $disposition, $m)) {
+                        $resolvedName = rawurldecode($m[1]);
+                    } elseif (preg_match('/filename="?([^";]+)"?/i', $disposition, $m)) {
+                        $resolvedName = trim($m[1]);
+                    }
+                }
+
+                if ($resolvedName === null || $resolvedName === '') {
+                    $urlPath = parse_url($url, PHP_URL_PATH) ?: '';
+                    $base = basename($urlPath);
+                    $resolvedName = ($base !== '' && $base !== '/') ? $base : ('download_' . time());
+                }
+
+                if (pathinfo($resolvedName, PATHINFO_EXTENSION) === '') {
+                    $contentType = strtolower(trim(explode(';', $response->getHeaderLine('Content-Type'))[0]));
+                    if ($contentType === '' && file_exists($tempPath)) {
+                        $contentType = (string) (mime_content_type($tempPath) ?: '');
+                    }
+                    $extMap = [
+                        'image/jpeg' => 'jpg',
+                        'image/jpg' => 'jpg',
+                        'image/png' => 'png',
+                        'image/webp' => 'webp',
+                        'image/gif' => 'gif',
+                        'application/pdf' => 'pdf',
+                        'video/mp4' => 'mp4',
+                        'audio/mpeg' => 'mp3',
+                        'text/plain' => 'txt',
+                        'text/csv' => 'csv',
+                        'application/json' => 'json',
+                        'application/zip' => 'zip',
+                    ];
+                    if (isset($extMap[$contentType])) {
+                        $resolvedName .= '.' . $extMap[$contentType];
+                    }
+                }
+            }
+
+            return $this->uploadFile($tempPath, $folderName, $makePublic, $resolvedName);
+        } finally {
+            if (file_exists($tempPath)) {
+                @unlink($tempPath);
+            }
+        }
     }
 
     /**
@@ -340,6 +542,118 @@ class GoogleDriveService
         $this->callWithRetry(function () use ($fileId) {
             $this->getService()->files->delete($fileId);
         });
+        $this->clearMetadataCache($fileId);
+    }
+
+    /**
+     * Move a file to trash (soft delete).
+     *
+     * @param string $fileId The ID of the file to trash
+     * @return Drive\DriveFile The updated file object
+     * @throws Exception If trashing fails
+     */
+    public function trashFile(string $fileId): Drive\DriveFile
+    {
+        $file = $this->callWithRetry(function () use ($fileId) {
+            $fileMetadata = new Drive\DriveFile(['trashed' => true]);
+            return $this->getService()->files->update($fileId, $fileMetadata, [
+                'fields' => 'id, name, trashed, parents, webViewLink, webContentLink',
+                'supportsAllDrives' => true,
+            ]);
+        });
+        $this->clearMetadataCache($fileId);
+        return $file;
+    }
+
+    /**
+     * Restore a trashed file from trash.
+     *
+     * @param string $fileId The ID of the file to restore
+     * @return Drive\DriveFile The updated file object
+     * @throws Exception If restoring fails
+     */
+    public function restoreFile(string $fileId): Drive\DriveFile
+    {
+        $file = $this->callWithRetry(function () use ($fileId) {
+            $fileMetadata = new Drive\DriveFile(['trashed' => false]);
+            return $this->getService()->files->update($fileId, $fileMetadata, [
+                'fields' => 'id, name, trashed, parents, webViewLink, webContentLink',
+                'supportsAllDrives' => true,
+            ]);
+        });
+        $this->clearMetadataCache($fileId);
+        return $file;
+    }
+
+    /**
+     * Move a file to a target folder path (creates target folders if needed).
+     *
+     * @param string $fileId           The ID of the file to move
+     * @param string $targetFolderPath Target folder name or nested path (e.g. "Archive/2026")
+     * @return Drive\DriveFile The updated file object
+     * @throws Exception If moving fails
+     */
+    public function moveFile(string $fileId, string $targetFolderPath): Drive\DriveFile
+    {
+        $file = $this->callWithRetry(function () use ($fileId, $targetFolderPath) {
+            $service = $this->getService();
+            $current = $service->files->get($fileId, [
+                'fields' => 'parents',
+                'supportsAllDrives' => true,
+            ]);
+            $previousParents = implode(',', $current->getParents() ?: []);
+            $targetFolderId = $this->getOrCreateFolderPath($targetFolderPath);
+
+            $params = [
+                'addParents' => $targetFolderId,
+                'fields' => 'id, name, parents, webViewLink, webContentLink',
+                'supportsAllDrives' => true,
+            ];
+            if ($previousParents !== '') {
+                $params['removeParents'] = $previousParents;
+            }
+
+            return $service->files->update($fileId, new Drive\DriveFile(), $params);
+        });
+        $this->clearMetadataCache($fileId);
+        return $file;
+    }
+
+    /**
+     * Find an existing non-trashed file in Google Drive matching a local file's MD5 checksum.
+     *
+     * @param string      $filePath   Local file path
+     * @param string|null $folderName Optional folder name/path to scope the search
+     * @return Drive\DriveFile|null
+     */
+    public function findByMd5(string $filePath, ?string $folderName = null): ?Drive\DriveFile
+    {
+        if (!is_file($filePath)) {
+            return null;
+        }
+        $md5 = md5_file($filePath);
+        if ($md5 === false) {
+            return null;
+        }
+
+        return $this->callWithRetry(function () use ($md5, $folderName) {
+            $service = $this->getService();
+            $query = "md5Checksum = '{$md5}' and trashed = false";
+            if ($folderName !== null && $folderName !== '') {
+                $folderId = $this->getOrCreateFolderPath($folderName);
+                $query .= " and '{$folderId}' in parents";
+            }
+
+            $res = $service->files->listFiles([
+                'q' => $query,
+                'pageSize' => 1,
+                'fields' => 'files(id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata)',
+                'supportsAllDrives' => true,
+                'includeItemsFromAllDrives' => true,
+            ]);
+            $files = $res->getFiles();
+            return count($files) > 0 ? $files[0] : null;
+        });
     }
 
     /**
@@ -352,7 +666,7 @@ class GoogleDriveService
      */
     public function renameFile(string $fileId, string $newName): Drive\DriveFile
     {
-        return $this->callWithRetry(function () use ($fileId, $newName) {
+        $file = $this->callWithRetry(function () use ($fileId, $newName) {
             $fileMetadata = new Drive\DriveFile([
                 'name' => $newName
             ]);
@@ -361,6 +675,8 @@ class GoogleDriveService
                 'fields' => 'id, name, parents, webViewLink, webContentLink'
             ]);
         });
+        $this->clearMetadataCache($fileId);
+        return $file;
     }
 
     /**
@@ -375,6 +691,7 @@ class GoogleDriveService
             ]);
             $this->getService()->permissions->create($fileId, $permission);
         });
+        $this->clearMetadataCache($fileId);
     }
 
     /**
@@ -414,7 +731,27 @@ class GoogleDriveService
     }
 
     /**
-     * Fetch file metadata from Google Drive.
+     * Set the TTL (in seconds) for the in-memory metadata cache. Set to 0 to disable caching.
+     */
+    public function setMetadataCacheTtl(int $seconds): void
+    {
+        $this->metadataCacheTtl = max(0, $seconds);
+    }
+
+    /**
+     * Clear cached metadata for a specific file ID, or clear the entire cache when null.
+     */
+    public function clearMetadataCache(?string $fileId = null): void
+    {
+        if ($fileId === null) {
+            $this->metadataCache = [];
+            return;
+        }
+        unset($this->metadataCache[$fileId]);
+    }
+
+    /**
+     * Fetch file metadata from Google Drive (with in-memory TTL caching).
      *
      * @param string $fileId The ID of the file
      * @return Drive\DriveFile
@@ -422,12 +759,28 @@ class GoogleDriveService
      */
     public function getFileMetadata(string $fileId): Drive\DriveFile
     {
-        return $this->callWithRetry(function () use ($fileId) {
+        if ($this->metadataCacheTtl > 0 && isset($this->metadataCache[$fileId])) {
+            if (time() < $this->metadataCache[$fileId]['expiresAt']) {
+                return $this->metadataCache[$fileId]['data'];
+            }
+            unset($this->metadataCache[$fileId]);
+        }
+
+        $meta = $this->callWithRetry(function () use ($fileId) {
             return $this->getService()->files->get($fileId, [
                 'fields' => 'id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, imageMediaMetadata',
                 'supportsAllDrives' => true,
             ]);
         });
+
+        if ($this->metadataCacheTtl > 0) {
+            $this->metadataCache[$fileId] = [
+                'data' => $meta,
+                'expiresAt' => time() + $this->metadataCacheTtl,
+            ];
+        }
+
+        return $meta;
     }
 
     /**
@@ -502,6 +855,84 @@ class GoogleDriveService
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * Export a Google Workspace document (Docs, Sheets, Slides) to a requested MIME type.
+     *
+     * @param string      $fileId         Google Drive file ID
+     * @param string      $exportMimeType Target export MIME type (e.g. 'application/pdf')
+     * @param string|null $destPath       Optional local file path to write the exported content
+     * @return string Exported file bytes
+     * @throws Exception
+     */
+    public function exportFile(string $fileId, string $exportMimeType, ?string $destPath = null): string
+    {
+        $content = $this->callWithRetry(function () use ($fileId, $exportMimeType) {
+            /** @var ResponseInterface $response */
+            $response = $this->getService()->files->export($fileId, $exportMimeType, [
+                'alt' => 'media',
+            ]);
+            return $response->getBody()->getContents();
+        });
+
+        if ($destPath !== null && $destPath !== '') {
+            if (file_put_contents($destPath, $content) === false) {
+                throw new Exception("Unable to write exported file to: {$destPath}");
+            }
+        }
+
+        return $content;
+    }
+
+    /**
+     * Bundle multiple Google Drive files into a local ZIP archive.
+     *
+     * @param string[] $fileIds     Array of Google Drive file IDs
+     * @param string   $destZipPath Destination local ZIP file path
+     * @return string Path to the created ZIP archive
+     * @throws Exception
+     */
+    public function createZipFromDriveFiles(array $fileIds, string $destZipPath): string
+    {
+        if (!class_exists('ZipArchive')) {
+            throw new Exception('ZipArchive extension is required to create ZIP archives.');
+        }
+
+        $zip = new \ZipArchive();
+        $res = $zip->open($destZipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        if ($res !== true) {
+            throw new Exception("Unable to create ZIP archive at: {$destZipPath}");
+        }
+
+        $usedNames = [];
+        try {
+            foreach ($fileIds as $fileId) {
+                $meta = $this->getFileMetadata($fileId);
+                $rawName = basename($meta->getName() ?: ($fileId . '.bin'));
+                $entryName = $rawName;
+
+                if (isset($usedNames[$entryName])) {
+                    $ext = pathinfo($rawName, PATHINFO_EXTENSION);
+                    $stem = pathinfo($rawName, PATHINFO_FILENAME);
+                    $counter = 1;
+                    do {
+                        $entryName = $ext !== ''
+                            ? "{$stem} ({$counter}).{$ext}"
+                            : "{$stem} ({$counter})";
+                        $counter++;
+                    } while (isset($usedNames[$entryName]));
+                }
+                $usedNames[$entryName] = true;
+
+                $bytes = $this->getFileStream($fileId)->getContents();
+                $zip->addFromString($entryName, $bytes);
+            }
+        } finally {
+            $zip->close();
+        }
+
+        return $destZipPath;
     }
 
     /**
@@ -617,6 +1048,231 @@ class GoogleDriveService
     }
 
     /**
+     * Serve a local file when available and readable (with HTTP 206 Range support),
+     * falling back cleanly to streaming from Google Drive.
+     *
+     * @param string      $driveFileId Google Drive file ID (fallback)
+     * @param string|null $localPath   Optional local file path
+     * @param bool        $download    True for attachment download, false for inline display
+     * @return void
+     * @throws Exception
+     */
+    public function serveHybrid(string $driveFileId, ?string $localPath = null, bool $download = false): void
+    {
+        if ($localPath === null || $localPath === '' || !is_file($localPath) || !is_readable($localPath)) {
+            $this->serveFile($driveFileId, $download);
+            return;
+        }
+
+        $fileSize = filesize($localPath);
+        if ($fileSize === false) {
+            $this->serveFile($driveFileId, $download);
+            return;
+        }
+
+        $mimeType = mime_content_type($localPath) ?: 'application/octet-stream';
+        $md5 = @md5_file($localPath);
+        $etag = '"' . ($md5 ?: md5($localPath . ':' . $fileSize . ':' . (int) @filemtime($localPath))) . '"';
+
+        if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim($_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
+            if (!headers_sent()) {
+                http_response_code(304);
+            }
+            return;
+        }
+
+        $disposition = $download ? 'attachment' : 'inline';
+        $rangeHeader = !empty($_SERVER['HTTP_RANGE']) ? trim($_SERVER['HTTP_RANGE']) : null;
+        $start = 0;
+        $end = $fileSize > 0 ? $fileSize - 1 : 0;
+        $isPartial = false;
+
+        if ($rangeHeader !== null && preg_match('/^bytes=(\d*)-(\d*)$/i', $rangeHeader, $matches)) {
+            $startStr = $matches[1];
+            $endStr = $matches[2];
+
+            if ($startStr === '' && $endStr !== '') {
+                $suffix = (int) $endStr;
+                $start = max(0, $fileSize - $suffix);
+                $end = $fileSize - 1;
+            } else {
+                $start = $startStr !== '' ? (int) $startStr : 0;
+                $end = $endStr !== '' ? (int) $endStr : ($fileSize - 1);
+            }
+
+            $end = min($end, $fileSize - 1);
+            if ($fileSize === 0 || $start > $end || $start >= $fileSize) {
+                if (!headers_sent()) {
+                    http_response_code(416);
+                    header("Content-Range: bytes */{$fileSize}");
+                }
+                return;
+            }
+            $isPartial = true;
+        }
+
+        $length = $fileSize === 0 ? 0 : ($end - $start + 1);
+
+        if (!headers_sent()) {
+            http_response_code($isPartial ? 206 : 200);
+            header('Content-Type: ' . $mimeType);
+            header('Accept-Ranges: bytes');
+            if ($isPartial) {
+                header("Content-Range: bytes {$start}-{$end}/{$fileSize}");
+            }
+            header('Content-Length: ' . $length);
+            header('ETag: ' . $etag);
+            header('Content-Disposition: ' . $disposition . '; filename="' . addslashes(basename($localPath)) . '"');
+        }
+
+        if ($length === 0) {
+            return;
+        }
+
+        $handle = fopen($localPath, 'rb');
+        if ($handle === false) {
+            return;
+        }
+
+        try {
+            if ($start > 0) {
+                fseek($handle, $start);
+            }
+            $remaining = $length;
+            while ($remaining > 0 && !feof($handle)) {
+                $chunkSize = min(8192, $remaining);
+                $chunk = fread($handle, $chunkSize);
+                if ($chunk === false || $chunk === '') {
+                    break;
+                }
+                echo $chunk;
+                $remaining -= strlen($chunk);
+            }
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Serve a resized & format-converted (webp/jpeg/png) image using GD with disk caching,
+     * falling back to serveFile() if GD is unavailable or the file is not an image.
+     *
+     * @param string $fileId  Google Drive file ID
+     * @param int    $width   Target width in pixels (0 keeps original width)
+     * @param int    $quality Output quality 0-100
+     * @param string $format  Target format: 'webp', 'jpeg', or 'png'
+     * @return void
+     * @throws Exception
+     */
+    public function serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp'): void
+    {
+        $meta = $this->getFileMetadata($fileId);
+        $mimeType = (string) ($meta->getMimeType() ?: '');
+
+        if (!function_exists('imagecreatefromstring') || strpos($mimeType, 'image/') !== 0) {
+            $this->serveFile($fileId);
+            return;
+        }
+
+        $normalizedFormat = strtolower($format);
+        if ($normalizedFormat === 'jpg') {
+            $normalizedFormat = 'jpeg';
+        }
+        if (!in_array($normalizedFormat, ['webp', 'jpeg', 'png'], true)) {
+            $normalizedFormat = 'webp';
+        }
+
+        $formatFnMap = [
+            'webp' => ['fn' => 'imagewebp', 'mime' => 'image/webp', 'ext' => 'webp'],
+            'jpeg' => ['fn' => 'imagejpeg', 'mime' => 'image/jpeg', 'ext' => 'jpg'],
+            'png'  => ['fn' => 'imagepng',  'mime' => 'image/png',  'ext' => 'png'],
+        ];
+
+        if (!function_exists($formatFnMap[$normalizedFormat]['fn'])) {
+            $fallback = null;
+            foreach ($formatFnMap as $fmt => $info) {
+                if (function_exists($info['fn'])) {
+                    $fallback = $fmt;
+                    break;
+                }
+            }
+            if ($fallback === null) {
+                $this->serveFile($fileId);
+                return;
+            }
+            $normalizedFormat = $fallback;
+        }
+
+        $outMime = $formatFnMap[$normalizedFormat]['mime'];
+        $outExt = $formatFnMap[$normalizedFormat]['ext'];
+        $quality = max(0, min(100, $quality));
+
+        $cacheDir = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . '/gdrive_img_cache/';
+        if (!is_dir($cacheDir)) {
+            @mkdir($cacheDir, 0775, true);
+        }
+
+        $cacheKey = sha1($fileId . '|' . ($meta->getMd5Checksum() ?? '') . '|' . $width . '|' . $quality . '|' . $normalizedFormat);
+        $cacheFile = $cacheDir . $cacheKey . '.' . $outExt;
+
+        if (file_exists($cacheFile) && is_readable($cacheFile)) {
+            if (!headers_sent()) {
+                header('Content-Type: ' . $outMime);
+                header('Content-Length: ' . filesize($cacheFile));
+                header('Cache-Control: public, max-age=86400');
+            }
+            echo file_get_contents($cacheFile);
+            return;
+        }
+
+        $raw = $this->getFileStream($fileId)->getContents();
+        $src = @imagecreatefromstring($raw);
+        if ($src === false) {
+            $this->serveFile($fileId);
+            return;
+        }
+
+        $img = $src;
+        $origW = imagesx($src);
+        $origH = imagesy($src);
+
+        if ($width > 0 && $origW > 0 && $origH > 0 && $origW !== $width) {
+            $newW = $width;
+            $newH = max(1, (int) round($origH * ($width / $origW)));
+            $dst = imagecreatetruecolor($newW, $newH);
+            if ($dst !== false) {
+                imagealphablending($dst, false);
+                imagesavealpha($dst, true);
+                imagecopyresampled($dst, $src, 0, 0, 0, 0, $newW, $newH, $origW, $origH);
+                imagedestroy($src);
+                $img = $dst;
+            }
+        }
+
+        if ($normalizedFormat === 'webp') {
+            imagewebp($img, $cacheFile, $quality);
+        } elseif ($normalizedFormat === 'jpeg') {
+            imagejpeg($img, $cacheFile, $quality);
+        } else {
+            $pngCompression = (int) round((100 - $quality) * 9 / 100);
+            imagepng($img, $cacheFile, $pngCompression);
+        }
+        imagedestroy($img);
+
+        if (!file_exists($cacheFile)) {
+            $this->serveFile($fileId);
+            return;
+        }
+
+        if (!headers_sent()) {
+            header('Content-Type: ' . $outMime);
+            header('Content-Length: ' . filesize($cacheFile));
+            header('Cache-Control: public, max-age=86400');
+        }
+        echo file_get_contents($cacheFile);
+    }
+
+    /**
      * List files inside a Google Drive folder (supports nested paths like "App/Videos").
      *
      * @param string $folderName Folder name or path
@@ -638,6 +1294,100 @@ class GoogleDriveService
                 'includeItemsFromAllDrives' => true,
             ]);
             return $res->getFiles();
+        });
+    }
+
+    /**
+     * List files inside a Google Drive folder with pagination support.
+     *
+     * @param string      $folderName Folder name or path
+     * @param int         $pageSize   Maximum number of files per page
+     * @param string|null $pageToken  Token from a previous paginated response
+     * @return array{files: Drive\DriveFile[], nextPageToken: ?string}
+     * @throws Exception
+     */
+    public function listFilesPaginated(string $folderName, int $pageSize = 50, ?string $pageToken = null): array
+    {
+        return $this->callWithRetry(function () use ($folderName, $pageSize, $pageToken) {
+            $service = $this->getService();
+            $folderId = $this->getOrCreateFolderPath($folderName);
+            $params = [
+                'q' => "'{$folderId}' in parents and trashed = false",
+                'pageSize' => $pageSize,
+                'fields' => 'nextPageToken, files(id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
+                'orderBy' => 'createdTime desc',
+                'supportsAllDrives' => true,
+                'includeItemsFromAllDrives' => true,
+            ];
+            if ($pageToken !== null && $pageToken !== '') {
+                $params['pageToken'] = $pageToken;
+            }
+            $res = $service->files->listFiles($params);
+            return [
+                'files' => $res->getFiles(),
+                'nextPageToken' => $res->getNextPageToken(),
+            ];
+        });
+    }
+
+    /**
+     * Search files across Google Drive using a Drive query or plain search term.
+     *
+     * @param string      $query     Drive query (e.g. "name contains 'report' and trashed = false") or plain keyword
+     * @param int         $pageSize  Maximum number of results per page
+     * @param string|null $pageToken Token from a previous search response
+     * @return array{files: Drive\DriveFile[], nextPageToken: ?string}
+     * @throws Exception
+     */
+    public function searchFiles(string $query, int $pageSize = 20, ?string $pageToken = null): array
+    {
+        return $this->callWithRetry(function () use ($query, $pageSize, $pageToken) {
+            $service = $this->getService();
+            $hasOperator = preg_match('/\b(contains|in|and|or|trashed|mimeType|name)\b|[=<>!]/i', $query) === 1;
+            $q = $hasOperator
+                ? $query
+                : "fullText contains '" . str_replace("'", "\\'", $query) . "' and trashed = false";
+
+            $params = [
+                'q' => $q,
+                'pageSize' => $pageSize,
+                'fields' => 'nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
+                'supportsAllDrives' => true,
+                'includeItemsFromAllDrives' => true,
+            ];
+            if ($pageToken !== null && $pageToken !== '') {
+                $params['pageToken'] = $pageToken;
+            }
+            $res = $service->files->listFiles($params);
+            return [
+                'files' => $res->getFiles(),
+                'nextPageToken' => $res->getNextPageToken(),
+            ];
+        });
+    }
+
+    /**
+     * Retrieve Google Drive storage quota information for the authenticated account.
+     *
+     * @return array{limit: int, usage: int, usageInDrive: int, freeBytes: int}
+     * @throws Exception
+     */
+    public function getStorageQuota(): array
+    {
+        return $this->callWithRetry(function () {
+            $about = $this->getService()->about->get(['fields' => 'storageQuota']);
+            $quota = $about->getStorageQuota();
+            $limit = (int) ($quota ? $quota->getLimit() : 0);
+            $usage = (int) ($quota ? $quota->getUsage() : 0);
+            $usageInDrive = (int) ($quota ? $quota->getUsageInDrive() : 0);
+            $freeBytes = $limit > 0 ? max(0, $limit - $usage) : 0;
+
+            return [
+                'limit' => $limit,
+                'usage' => $usage,
+                'usageInDrive' => $usageInDrive,
+                'freeBytes' => $freeBytes,
+            ];
         });
     }
 
@@ -903,9 +1653,9 @@ class GoogleDriveService
      */
     private function refreshAccessToken(bool $force = false): void
     {
-        if (!file_exists($this->tokenPath)) {
-            // No token file. Caller must handle auth flow.
-             return; 
+        if ($this->isServiceAccount || !$this->tokenPath || !file_exists($this->tokenPath)) {
+            // Service account or no token file. Caller must handle auth flow.
+            return;
         }
 
         $content = file_get_contents($this->tokenPath);
