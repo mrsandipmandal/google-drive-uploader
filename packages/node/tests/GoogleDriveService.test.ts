@@ -7,7 +7,7 @@ import { Readable, Writable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { google } from 'googleapis';
-import { GoogleDriveService, createExpressMediaHandler } from '../src/index.js';
+import { GoogleDriveService, createExpressMediaHandler, createWebMediaHandler } from '../src/index.js';
 
 describe('GoogleDriveService', () => {
   it('generates embed, preview, and thumbnail links', () => {
@@ -261,8 +261,9 @@ describe('GoogleDriveService', () => {
 
       // findByMd5 + deduplicate hit
       filesList.mockResolvedValueOnce({ data: { files: [{ id: 'folder1', name: 'uploads' }] } });
+      const expectedMd5 = crypto.createHash('md5').update('HELLO_DRIVE_WORLD').digest('hex');
       filesList.mockResolvedValueOnce({
-        data: { files: [{ id: 'existing-id', name: 'sample.txt', md5Checksum: 'abc' }] },
+        data: { files: [{ id: 'existing-id', name: 'sample.txt', md5Checksum: expectedMd5 }] },
       });
       const deduped = await svc.uploadFile(filePath, 'uploads', true, undefined, { deduplicate: true });
       expect(deduped.id).toBe('existing-id');
@@ -566,5 +567,369 @@ describe('GoogleDriveService', () => {
       ETag: '"abc123"',
     }));
     expect(Buffer.concat(chunks).toString('utf-8')).toBe('PNG_BYTES');
+  });
+
+  it('setSharedDrive configures driveId and corpora on Drive API calls', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    expect(svc.setSharedDrive('drive-99', true)).toBe(svc);
+
+    const listMock = vi.fn().mockResolvedValue({ data: { files: [{ id: 'f1', name: 'doc.txt' }] } });
+    const createMock = vi.fn().mockResolvedValue({ data: { id: 'folder-1' } });
+    const getMock = vi.fn().mockResolvedValue({ data: { id: 'f1', name: 'doc.txt' } });
+    const updateMock = vi.fn().mockResolvedValue({ data: { id: 'f1', name: 'renamed.txt' } });
+    const deleteMock = vi.fn().mockResolvedValue({});
+    const permMock = vi.fn().mockResolvedValue({});
+
+    vi.spyOn(svc as unknown as { getService: () => Promise<unknown> }, 'getService').mockResolvedValue({
+      files: {
+        list: listMock,
+        create: createMock,
+        get: getMock,
+        update: updateMock,
+        delete: deleteMock,
+      },
+      permissions: { create: permMock },
+    });
+
+    await svc.searchFiles("name='doc.txt'");
+    expect(listMock).toHaveBeenCalledWith(expect.objectContaining({
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      driveId: 'drive-99',
+      corpora: 'drive',
+    }));
+
+    await svc.getOrCreateFolder('SubFolder');
+    expect(listMock).toHaveBeenCalledWith(expect.objectContaining({
+      driveId: 'drive-99',
+      corpora: 'drive',
+    }));
+
+    await svc.getFileMetadata('f1');
+    expect(getMock).toHaveBeenCalledWith(expect.objectContaining({
+      fileId: 'f1',
+      supportsAllDrives: true,
+    }));
+
+    await svc.renameFile('f1', 'renamed.txt');
+    expect(updateMock).toHaveBeenCalledWith(expect.objectContaining({
+      fileId: 'f1',
+      supportsAllDrives: true,
+    }));
+
+    await svc.setPublicPermissions('f1');
+    expect(permMock).toHaveBeenCalledWith(expect.objectContaining({
+      fileId: 'f1',
+      supportsAllDrives: true,
+    }));
+
+    await svc.deleteFile('f1');
+    expect(deleteMock).toHaveBeenCalledWith(expect.objectContaining({
+      fileId: 'f1',
+      supportsAllDrives: true,
+    }));
+
+    svc.setSharedDrive(null, false);
+    await svc.searchFiles("name='other.txt'");
+    expect(listMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      supportsAllDrives: false,
+      includeItemsFromAllDrives: false,
+    }));
+    const lastListArg = listMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(lastListArg.driveId).toBeUndefined();
+    expect(lastListArg.corpora).toBeUndefined();
+  });
+
+  it('serveOptimizedImage supports ETag/304 and memory + disk cache HIT/MISS', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdrive-img-cache-'));
+    try {
+      const svc = new GoogleDriveService('credentials.json', 'token.json');
+      expect(svc.setImageCacheDir(tmpDir)).toBe(svc);
+
+      vi.spyOn(svc, 'getFileMetadata').mockResolvedValue({
+        id: 'img-cache-1',
+        name: 'photo.png',
+        mimeType: 'image/png',
+        size: '9',
+        md5Checksum: 'hash123',
+      });
+      const streamSpy = vi
+        .spyOn(svc, 'getFileStream')
+        .mockResolvedValue(Readable.from([Buffer.from('PNG_BYTES')]));
+
+      const makeRes = () => {
+        const chunks: Buffer[] = [];
+        const res = new Writable({
+          write(chunk, _enc, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+          },
+        }) as unknown as ServerResponse & { writeHead: ReturnType<typeof vi.fn> };
+        res.writeHead = vi.fn();
+        return { res, chunks };
+      };
+
+      // 1. First request -> MISS
+      const r1 = makeRes();
+      await svc.serveOptimizedImage('img-cache-1', r1.res, { width: 300, format: 'webp', quality: 80 });
+      expect(r1.res.writeHead).toHaveBeenCalledWith(200, expect.objectContaining({
+        'X-Cache': 'MISS',
+        ETag: '"hash123"',
+      }));
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Second request -> memory HIT (no extra getFileStream)
+      const r2 = makeRes();
+      await svc.serveOptimizedImage('img-cache-1', r2.res, { width: 300, format: 'webp', quality: 80 });
+      expect(r2.res.writeHead).toHaveBeenCalledWith(200, expect.objectContaining({
+        'X-Cache': 'HIT',
+        ETag: '"hash123"',
+      }));
+      expect(Buffer.concat(r2.chunks).toString('utf-8')).toBe('PNG_BYTES');
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+
+      // 3. New service instance pointing to same disk cache dir -> disk HIT
+      const svc2 = new GoogleDriveService('credentials.json', 'token.json').setImageCacheDir(tmpDir);
+      vi.spyOn(svc2, 'getFileMetadata').mockResolvedValue({
+        id: 'img-cache-1',
+        name: 'photo.png',
+        mimeType: 'image/png',
+        size: '9',
+        md5Checksum: 'hash123',
+      });
+      const streamSpy2 = vi.spyOn(svc2, 'getFileStream');
+      const r3 = makeRes();
+      await svc2.serveOptimizedImage('img-cache-1', r3.res, { width: 300, format: 'webp', quality: 80 });
+      expect(r3.res.writeHead).toHaveBeenCalledWith(200, expect.objectContaining({
+        'X-Cache': 'HIT',
+        ETag: '"hash123"',
+      }));
+      expect(Buffer.concat(r3.chunks).toString('utf-8')).toBe('PNG_BYTES');
+      expect(streamSpy2).not.toHaveBeenCalled();
+
+      // 4. If-None-Match -> 304 Not Modified
+      const r4 = makeRes();
+      await svc2.serveOptimizedImage('img-cache-1', r4.res, {
+        width: 300,
+        format: 'webp',
+        quality: 80,
+        req: { headers: { 'if-none-match': '"hash123"' } } as unknown as IncomingMessage,
+      });
+      expect(r4.res.writeHead).toHaveBeenCalledWith(304, { ETag: '"hash123"' });
+      expect(r4.chunks).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('createWebMediaHandler handles 404, 403, 304, 206 Range, ?thumb=1, and ?download=1', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json', 'web-secret');
+    vi.spyOn(svc, 'getFileMetadata').mockResolvedValue({
+      id: 'file-w1',
+      name: 'clip.mp4',
+      mimeType: 'video/mp4',
+      size: '10',
+      md5Checksum: 'etag-w1',
+    });
+    vi.spyOn(svc, 'getFileStream').mockImplementation(async () =>
+      Readable.from([Buffer.from('0123456789')])
+    );
+    vi.spyOn(svc, 'getFileRangeResponse').mockResolvedValue({
+      status: 206,
+      headers: {
+        'content-range': 'bytes 0-3/10',
+        'content-length': '4',
+      },
+      stream: Readable.from([Buffer.from('0123')]),
+    });
+    vi.spyOn(svc, 'getThumbnailStream').mockResolvedValue({
+      stream: Readable.from([Buffer.from('THUMB_BYTES')]),
+      contentType: 'image/jpeg',
+      contentLength: '11',
+    });
+
+    const handler = createWebMediaHandler(
+      svc,
+      async (_req, ctx) => {
+        const params = await ctx?.params;
+        return params?.id === 'missing' ? null : 'file-w1';
+      },
+      {
+        requireSignedUrl: true,
+        allowedDomains: ['app.example.com'],
+        strictReferer: true,
+      }
+    );
+
+    // 404
+    const res404 = await handler(new Request('https://app.example.com/media/missing'), {
+      params: Promise.resolve({ id: 'missing' }),
+    });
+    expect(res404.status).toBe(404);
+
+    // 403 without signature
+    const res403 = await handler(new Request('https://app.example.com/media/file-w1'), {
+      params: { id: 'file-w1' },
+    });
+    expect(res403.status).toBe(403);
+
+    const signedUrl = svc.createSignedUrl(
+      'https://app.example.com/media/file-w1',
+      'file-w1',
+      300,
+      '',
+      'web-secret'
+    );
+
+    // 304 If-None-Match
+    const res304 = await handler(
+      new Request(signedUrl, {
+        headers: {
+          referer: 'https://app.example.com/page',
+          'if-none-match': '"etag-w1"',
+        },
+      }),
+      { params: { id: 'file-w1' } }
+    );
+    expect(res304.status).toBe(304);
+    expect(res304.headers.get('etag')).toBe('"etag-w1"');
+
+    // 206 Range
+    const res206 = await handler(
+      new Request(signedUrl, {
+        headers: {
+          referer: 'https://app.example.com/page',
+          range: 'bytes=0-3',
+        },
+      }),
+      { params: { id: 'file-w1' } }
+    );
+    expect(res206.status).toBe(206);
+    expect(res206.headers.get('content-range')).toBe('bytes 0-3/10');
+    expect(await res206.text()).toBe('0123');
+
+    // ?thumb=1
+    const resThumb = await handler(
+      new Request(`${signedUrl}&thumb=1&w=320`, {
+        headers: { referer: 'https://app.example.com/page' },
+      }),
+      { params: { id: 'file-w1' } }
+    );
+    expect(resThumb.status).toBe(200);
+    expect(resThumb.headers.get('content-type')).toBe('image/jpeg');
+    expect(await resThumb.text()).toBe('THUMB_BYTES');
+
+    // ?download=1
+    const resDownload = await handler(
+      new Request(`${signedUrl}&download=1`, {
+        headers: { referer: 'https://app.example.com/page' },
+      }),
+      { params: { id: 'file-w1' } }
+    );
+    expect(resDownload.status).toBe(200);
+    expect(resDownload.headers.get('content-disposition')).toBe('attachment; filename="clip.mp4"');
+    expect(await resDownload.text()).toBe('0123456789');
+  });
+
+  it('serveZip streams PKZIP buffer in memory with attachment headers', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    vi.spyOn(svc, 'getFileMetadata').mockImplementation(async (id) => ({
+      id,
+      name: id === 'z1' ? 'hello.txt' : 'world.txt',
+    }));
+    vi.spyOn(svc, 'getFileStream').mockImplementation(async (id) =>
+      Readable.from([Buffer.from(id === 'z1' ? 'HELLO' : 'WORLD')])
+    );
+
+    const chunks: Buffer[] = [];
+    const res = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(Buffer.from(chunk));
+        cb();
+      },
+    }) as unknown as ServerResponse & { writeHead: ReturnType<typeof vi.fn> };
+    res.writeHead = vi.fn();
+
+    await svc.serveZip(['z1', 'z2'], res, 'bundle.zip');
+
+    const zipBuf = Buffer.concat(chunks);
+    expect(res.writeHead).toHaveBeenCalledWith(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="bundle.zip"',
+      'Content-Length': String(zipBuf.length),
+    });
+    expect(zipBuf.subarray(0, 4).toString('binary')).toBe('PK\x03\x04');
+    expect(zipBuf.includes(Buffer.from('hello.txt'))).toBe(true);
+    expect(zipBuf.includes(Buffer.from('world.txt'))).toBe(true);
+  });
+
+  it('supports watchFile, watchChanges, and stopChannel for Drive push webhooks', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    const fileWatchMock = vi.fn().mockResolvedValue({
+      data: {
+        id: 'ch-file-1',
+        resourceId: 'res-file-1',
+        expiration: '1700000000000',
+      },
+    });
+    const getStartPageTokenMock = vi.fn().mockResolvedValue({
+      data: { startPageToken: 'page-100' },
+    });
+    const changesWatchMock = vi.fn().mockResolvedValue({
+      data: {
+        id: 'ch-changes-1',
+        resourceId: 'res-changes-1',
+      },
+    });
+    const channelsStopMock = vi.fn().mockResolvedValue({});
+
+    vi.spyOn(svc as unknown as { getService: () => Promise<unknown> }, 'getService').mockResolvedValue({
+      files: { watch: fileWatchMock },
+      changes: { getStartPageToken: getStartPageTokenMock, watch: changesWatchMock },
+      channels: { stop: channelsStopMock },
+    });
+
+    const ch1 = await svc.watchFile('file-abc', 'https://example.com/webhook', {
+      channelId: 'ch-file-1',
+      token: 'verify-tok',
+      expirationMs: 60_000,
+    });
+    expect(ch1.id).toBe('ch-file-1');
+    expect(fileWatchMock).toHaveBeenCalledWith(expect.objectContaining({
+      fileId: 'file-abc',
+      supportsAllDrives: true,
+      requestBody: expect.objectContaining({
+        id: 'ch-file-1',
+        type: 'web_hook',
+        address: 'https://example.com/webhook',
+        token: 'verify-tok',
+      }),
+    }));
+
+    const ch2 = await svc.watchChanges('https://example.com/changes', {
+      channelId: 'ch-changes-1',
+      token: 'chg-tok',
+    });
+    expect(ch2.id).toBe('ch-changes-1');
+    expect(getStartPageTokenMock).toHaveBeenCalledWith({ supportsAllDrives: true });
+    expect(changesWatchMock).toHaveBeenCalledWith(expect.objectContaining({
+      pageToken: 'page-100',
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      requestBody: expect.objectContaining({
+        id: 'ch-changes-1',
+        type: 'web_hook',
+        address: 'https://example.com/changes',
+        token: 'chg-tok',
+      }),
+    }));
+
+    await svc.stopChannel('ch-changes-1', 'res-changes-1');
+    expect(channelsStopMock).toHaveBeenCalledWith({
+      requestBody: {
+        id: 'ch-changes-1',
+        resourceId: 'res-changes-1',
+      },
+    });
   });
 });

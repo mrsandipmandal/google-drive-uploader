@@ -21,6 +21,17 @@ Upload images, videos, audio, PDFs, and documents **privately** to Google Drive,
 
 ---
 
+## Latest Updates (v1.3.0)
+
+- **Google Shared Drives (Team Drives) Support (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
+- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304 Not Modified`), disk cache, and `X-Cache: HIT|MISS` headers on `serveOptimizedImage()` / `prepare_optimized_image()`.
+- **Streaming HTTP ZIP Download (`serveZip` / `prepare_zip_download`)**: Stream multi-file `.zip` archives directly over HTTP (`application/zip`) without leaving temporary files behind.
+- **Web-Standard Handler (`createWebMediaHandler` in Node.js)**: Drop-in Web `Request`/`Response` handler for **Next.js App Router**, **Hono**, and **Bun**.
+- **Built-in CLI (`open-gdrive`)**: Run `quota`, `search`, `upload`, and `sync --prune` directly from the terminal in PHP (`vendor/bin/open-gdrive`), Python (`open-gdrive`), and Node.js (`npx open-gdrive`).
+- **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**: Subscribe to real-time Google Drive change notifications.
+
+---
+
 ## Features
 
 ### Authentication & Reliability
@@ -207,12 +218,16 @@ $quota = $drive->getStorageQuota(); // ['limit' => ..., 'usage' => ..., 'usageIn
 | `trashFile(string $fileId)` / `restoreFile(string $fileId)` | Soft-delete to Trash or restore from Trash |
 | `deleteFile(string $fileId): void` | Permanently delete a file |
 | `setPublicPermissions(string $fileId): void` | Grant `anyone` read access |
+| `setSharedDrive(?string $driveId = null, bool $supportsAllDrives = true)` | Enable Shared Drives (Team Drives) & optionally scope to a `driveId` |
 | `setMetadataCacheTtl(int $seconds): void` / `clearMetadataCache(?string $fileId = null): void` | Configure or clear in-memory metadata cache |
+| `setImageCacheDir(?string $dir)` | Configure disk cache directory for `serveOptimizedImage()` |
 | `getFileMetadata(string $fileId)` | Fetch `id, name, mimeType, size, md5Checksum, thumbnailLink, videoMediaMetadata` |
 | `getFileStream(string $fileId, ?string $rangeHeader = null)` | Get PSR-7 stream via `alt=media` |
 | `downloadFile(string $fileId, string $destPath): void` | Stream Drive file to local disk |
 | `exportFile(string $fileId, string $exportMimeType, ?string $destPath = null): string` | Export Google Workspace Docs/Sheets/Slides to target MIME type |
 | `createZipFromDriveFiles(array $fileIds, string $destZipPath): string` | Bundle multiple Drive files into a local ZIP archive |
+| `serveZip(array $fileIds, string $zipFilename = 'archive.zip'): void` | Stream multiple Drive files directly as an HTTP ZIP download |
+| `watchFile($fileId, $webhookUrl, ...)` / `watchChanges($webhookUrl, ...)` / `stopChannel($channelId, $resourceId)` | Subscribe to or stop Google Drive push webhook channels |
 | `serveFile(string $fileId, bool $download = false, bool $blockDirectVisit = false): void` | Stream to HTTP client with `206 Range` & `ETag` |
 | `serveHybrid(string $driveFileId, ?string $localPath = null, bool $download = false): void` | Serve from local disk if present, else stream from Drive |
 | `serveThumbnail(string $fileId, int $width = 400): void` | Proxy Drive thumbnail to HTTP client |

@@ -495,3 +495,227 @@ def test_prepare_optimized_image_fallback_and_pillow():
         assert headers2["Content-Length"] == str(len(b"WEBP_BYTES"))
         assert data2 == b"WEBP_BYTES"
         fake_img.resize.assert_called_once_with((100, 50))
+
+
+def test_shared_drive_support():
+    svc = _make_service()
+    assert svc.supports_all_drives is True
+    assert svc.shared_drive_id is None
+
+    ret = svc.set_shared_drive("drive_abc", supports_all_drives=True)
+    assert ret is svc
+    assert svc.shared_drive_id == "drive_abc"
+    assert svc.supports_all_drives is True
+
+    mock_drive = MagicMock()
+    mock_drive.files().list().execute.return_value = {"files": [], "nextPageToken": None}
+    mock_drive.files().create().execute.return_value = {"id": "folder_in_sd"}
+
+    with patch.object(svc, "get_service", return_value=mock_drive):
+        svc.search_files("report")
+        list_kwargs = mock_drive.files().list.call_args.kwargs
+        assert list_kwargs["supportsAllDrives"] is True
+        assert list_kwargs["includeItemsFromAllDrives"] is True
+        assert list_kwargs["driveId"] == "drive_abc"
+        assert list_kwargs["corpora"] == "drive"
+
+        fid = svc.get_or_create_folder("Reports")
+        assert fid == "folder_in_sd"
+        create_kwargs = mock_drive.files().create.call_args.kwargs
+        assert create_kwargs["body"]["parents"] == ["drive_abc"]
+        assert create_kwargs["supportsAllDrives"] is True
+
+        svc.set_shared_drive(None, supports_all_drives=False)
+        svc.get_file_metadata("f1")
+        assert mock_drive.files().get.call_args.kwargs["supportsAllDrives"] is False
+        svc.rename_file("f1", "new.txt")
+        assert mock_drive.files().update.call_args.kwargs["supportsAllDrives"] is False
+        svc.delete_file("f1")
+        assert mock_drive.files().delete.call_args.kwargs["supportsAllDrives"] is False
+        svc.set_public_permissions("f1")
+        assert mock_drive.permissions().create.call_args.kwargs["supportsAllDrives"] is False
+
+
+def test_prepare_optimized_image_etag_304_and_caching():
+    import sys
+    import types
+
+    fake_img = MagicMock()
+    fake_img.width = 200
+    fake_img.height = 100
+    fake_img.mode = "RGB"
+    fake_img.__enter__ = lambda self=fake_img: self
+    fake_img.__exit__ = lambda *args: False
+
+    resized_img = MagicMock()
+    resized_img.mode = "RGB"
+    resized_img.save = lambda buf, **kwargs: buf.write(b"CACHED_WEBP")
+    fake_img.resize.return_value = resized_img
+
+    fake_pil_image = types.SimpleNamespace(open=lambda buf: fake_img)
+    fake_pil = types.SimpleNamespace(Image=fake_pil_image)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        svc = _make_service().set_image_cache_dir(tmpdir)
+        meta = {"id": "img1", "mimeType": "image/jpeg", "md5Checksum": "abc123"}
+
+        with patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_pil_image}), patch.object(
+            svc, "get_file_metadata", return_value=meta
+        ), patch.object(svc, "get_file_stream", return_value=iter([b"ORIG_BYTES"])) as mock_stream:
+            # First call: MISS
+            st1, h1, b1 = svc.prepare_optimized_image("img1", width=100, quality=85, fmt="webp")
+            assert st1 == 200
+            assert h1["X-Cache"] == "MISS"
+            assert h1["ETag"].startswith('"') and h1["ETag"].endswith('"')
+            assert b1 == b"CACHED_WEBP"
+            assert mock_stream.call_count == 1
+
+            # Second call: memory HIT
+            st2, h2, b2 = svc.prepare_optimized_image("img1", width=100, quality=85, fmt="webp")
+            assert st2 == 200
+            assert h2["X-Cache"] == "HIT"
+            assert h2["ETag"] == h1["ETag"]
+            assert b2 == b"CACHED_WEBP"
+            assert mock_stream.call_count == 1
+
+            # If-None-Match: 304
+            st304, h304, b304 = svc.prepare_optimized_image(
+                "img1",
+                width=100,
+                quality=85,
+                fmt="webp",
+                request_headers={"If-None-Match": h1["ETag"]},
+            )
+            assert st304 == 304
+            assert h304 == {"ETag": h1["ETag"]}
+            assert b304 == b""
+
+        # New service instance with empty memory cache hits disk cache
+        svc2 = _make_service().set_image_cache_dir(tmpdir)
+        with patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_pil_image}), patch.object(
+            svc2, "get_file_metadata", return_value=meta
+        ), patch.object(svc2, "get_file_stream") as mock_stream2:
+            st3, h3, b3 = svc2.prepare_optimized_image("img1", width=100, quality=85, fmt="webp")
+            assert st3 == 200
+            assert h3["X-Cache"] == "HIT"
+            assert h3["ETag"] == h1["ETag"]
+            assert b3 == b"CACHED_WEBP"
+            mock_stream2.assert_not_called()
+
+
+def test_prepare_zip_download():
+    import zipfile
+
+    svc = _make_service()
+    metas = {
+        "f1": {"id": "f1", "name": "one.txt"},
+        "f2": {"id": "f2", "name": "two.txt"},
+    }
+    streams = {
+        "f1": [b"hello "],
+        "f2": [b"world"],
+    }
+
+    created_paths = []
+    orig_mkstemp = tempfile.mkstemp
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, path = orig_mkstemp(*args, **kwargs)
+        created_paths.append(path)
+        return fd, path
+
+    with patch("open_gdrive.service.tempfile.mkstemp", side_effect=tracking_mkstemp), patch.object(
+        svc, "get_file_metadata", side_effect=lambda fid: metas[fid]
+    ), patch.object(svc, "get_file_stream", side_effect=lambda fid: iter(streams[fid])):
+        status, headers, body_iter = svc.prepare_zip_download(["f1", "f2"], zip_filename="photos.zip")
+        assert status == 200
+        assert headers["Content-Type"] == "application/zip"
+        assert headers["Content-Disposition"] == 'attachment; filename="photos.zip"'
+        payload = b"".join(body_iter)
+        assert headers["Content-Length"] == str(len(payload))
+
+    assert len(created_paths) == 1
+    assert not Path(created_paths[0]).exists()
+
+    with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+        assert set(zf.namelist()) == {"one.txt", "two.txt"}
+        assert zf.read("one.txt") == b"hello "
+        assert zf.read("two.txt") == b"world"
+
+
+def test_watch_file_watch_changes_and_stop_channel():
+    svc = _make_service()
+    mock_drive = MagicMock()
+    mock_drive.files().watch().execute.return_value = {"id": "ch1", "resourceId": "res1"}
+    mock_drive.changes().getStartPageToken().execute.return_value = {"startPageToken": "42"}
+    mock_drive.changes().watch().execute.return_value = {"id": "ch2", "resourceId": "res2"}
+
+    with patch.object(svc, "get_service", return_value=mock_drive):
+        res_file = svc.watch_file(
+            "file123",
+            "https://example.com/hook",
+            channel_id="ch1",
+            token="tok",
+            expiration_ms=1700000000000,
+        )
+        assert res_file == {"id": "ch1", "resourceId": "res1"}
+        mock_drive.files().watch.assert_called_with(
+            fileId="file123",
+            body={
+                "id": "ch1",
+                "type": "web_hook",
+                "address": "https://example.com/hook",
+                "token": "tok",
+                "expiration": "1700000000000",
+            },
+            supportsAllDrives=True,
+        )
+
+        res_changes = svc.watch_changes("https://example.com/changes", channel_id="ch2")
+        assert res_changes == {"id": "ch2", "resourceId": "res2"}
+        mock_drive.changes().watch.assert_called_with(
+            pageToken="42",
+            body={"id": "ch2", "type": "web_hook", "address": "https://example.com/changes"},
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+
+        svc.stop_channel("ch1", "res1")
+        mock_drive.channels().stop.assert_called_with(body={"id": "ch1", "resourceId": "res1"})
+
+
+def test_cli_help_and_commands(capsys, monkeypatch):
+    import pytest
+    from open_gdrive import cli
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--help"])
+    assert exc_info.value.code == 0
+    capsys.readouterr()
+
+    monkeypatch.setenv("GDRIVE_CREDENTIALS_PATH", "/env/creds.json")
+    monkeypatch.setenv("GDRIVE_TOKEN_PATH", "/env/tok.json")
+
+    mock_svc = MagicMock()
+    mock_svc.get_storage_quota.return_value = {"limit": 100, "usage": 10, "usageInDrive": 10, "freeBytes": 90}
+    mock_svc.search_files.return_value = {"files": [{"id": "1", "name": "a.pdf"}], "nextPageToken": None}
+    mock_svc.upload_file.return_value = {"id": "u1", "name": "a.txt"}
+    mock_svc.sync_directory.return_value = {"synced": 2, "pruned": 1, "failed": []}
+
+    with patch("open_gdrive.cli.GoogleDriveService", return_value=mock_svc) as mock_cls:
+        assert cli.main(["quota"]) == 0
+        mock_cls.assert_called_with("/env/creds.json", token_path="/env/tok.json")
+        assert json.loads(capsys.readouterr().out)["freeBytes"] == 90
+
+        assert cli.main(["--credentials", "c.json", "--token", "t.json", "search", "invoice", "--page-size", "5"]) == 0
+        mock_cls.assert_called_with("c.json", token_path="t.json")
+        mock_svc.search_files.assert_called_with("invoice", page_size=5)
+        capsys.readouterr()
+
+        assert cli.main(["upload", "a.txt", "Docs", "--private", "--deduplicate"]) == 0
+        mock_svc.upload_file.assert_called_with("a.txt", "Docs", make_public=False, deduplicate=True)
+        capsys.readouterr()
+
+        assert cli.main(["sync", "/tmp/local", "Backups", "--prune"]) == 0
+        mock_svc.sync_directory.assert_called_with("/tmp/local", "Backups", prune_verified=True)
+        capsys.readouterr()

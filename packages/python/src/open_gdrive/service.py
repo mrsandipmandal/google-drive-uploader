@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
@@ -49,6 +50,37 @@ class GoogleDriveService:
         self._metadata_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._metadata_cache_ttl: int = 300
         self._cache_lock = threading.Lock()
+        self.supports_all_drives: bool = True
+        self.shared_drive_id: Optional[str] = None
+        self._image_cache_dir: Optional[str] = None
+        self._optimized_image_cache: Dict[str, Tuple[str, bytes]] = {}
+
+    def set_shared_drive(
+        self,
+        drive_id: Optional[str] = None,
+        supports_all_drives: bool = True,
+    ) -> "GoogleDriveService":
+        """Configure Shared Drive (Team Drive) support for API requests."""
+        self.shared_drive_id = drive_id
+        self.supports_all_drives = bool(supports_all_drives)
+        return self
+
+    def set_image_cache_dir(self, cache_dir: Optional[str]) -> "GoogleDriveService":
+        """Configure an optional disk directory for caching optimized images."""
+        if cache_dir is not None:
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        self._image_cache_dir = cache_dir
+        return self
+
+    def _list_drive_kwargs(self) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "supportsAllDrives": self.supports_all_drives,
+            "includeItemsFromAllDrives": self.supports_all_drives,
+        }
+        if self.shared_drive_id:
+            kwargs["driveId"] = self.shared_drive_id
+            kwargs["corpora"] = "drive"
+        return kwargs
 
     def get_auth_url(self, redirect_uri: str) -> str:
         """Generate the OAuth2 authorization URL."""
@@ -175,13 +207,14 @@ class GoogleDriveService:
             )
             if parent_id:
                 query += f" and '{parent_id}' in parents"
+            elif self.shared_drive_id:
+                query += f" and '{self.shared_drive_id}' in parents"
 
             res = service.files().list(
                 q=query,
                 fields="files(id, name)",
                 spaces="drive",
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
+                **self._list_drive_kwargs(),
             ).execute()
             files = res.get("files", [])
             if files:
@@ -193,11 +226,13 @@ class GoogleDriveService:
             }
             if parent_id:
                 metadata["parents"] = [parent_id]
+            elif self.shared_drive_id:
+                metadata["parents"] = [self.shared_drive_id]
 
             folder = service.files().create(
                 body=metadata,
                 fields="id",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
             return folder["id"]
 
@@ -241,7 +276,7 @@ class GoogleDriveService:
                 body=metadata,
                 media_body=media,
                 fields="id, name, webViewLink, webContentLink, mimeType, size",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             )
 
             if on_progress is not None:
@@ -280,7 +315,10 @@ class GoogleDriveService:
     def delete_file(self, file_id: str) -> None:
         """Permanently delete a file from Google Drive."""
         def _op() -> None:
-            self.get_service().files().delete(fileId=file_id, supportsAllDrives=True).execute()
+            self.get_service().files().delete(
+                fileId=file_id,
+                supportsAllDrives=self.supports_all_drives,
+            ).execute()
 
         self._call_with_retry(_op)
         self.clear_metadata_cache(file_id)
@@ -292,7 +330,7 @@ class GoogleDriveService:
                 fileId=file_id,
                 body={"trashed": True},
                 fields="id, name, trashed",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
 
         res = self._call_with_retry(_op)
@@ -306,7 +344,7 @@ class GoogleDriveService:
                 fileId=file_id,
                 body={"trashed": False},
                 fields="id, name, trashed",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
 
         res = self._call_with_retry(_op)
@@ -321,14 +359,14 @@ class GoogleDriveService:
             meta = service.files().get(
                 fileId=file_id,
                 fields="parents",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
             previous_parents = ",".join(meta.get("parents", []))
             update_kwargs: Dict[str, Any] = {
                 "fileId": file_id,
                 "addParents": target_folder_id,
                 "fields": "id, name, parents",
-                "supportsAllDrives": True,
+                "supportsAllDrives": self.supports_all_drives,
             }
             if previous_parents:
                 update_kwargs["removeParents"] = previous_parents
@@ -352,20 +390,30 @@ class GoogleDriveService:
 
         def _op() -> Optional[Dict[str, Any]]:
             service = self.get_service()
-            query = f"md5Checksum='{md5_hex}' and trashed=false"
+            query = "trashed=false and mimeType!='application/vnd.google-apps.folder'"
             if folder_name:
                 folder_id = self.get_or_create_folder_path(folder_name)
                 query += f" and '{folder_id}' in parents"
-            res = service.files().list(
-                q=query,
-                pageSize=1,
-                fields="files(id, name, webViewLink, webContentLink, mimeType, size, md5Checksum)",
-                spaces="drive",
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            ).execute()
-            files = res.get("files", [])
-            return files[0] if files else None
+
+            page_token: Optional[str] = None
+            while True:
+                list_kwargs: Dict[str, Any] = {
+                    "q": query,
+                    "pageSize": 100,
+                    "fields": "nextPageToken, files(id, name, webViewLink, webContentLink, mimeType, size, md5Checksum)",
+                    "spaces": "drive",
+                    **self._list_drive_kwargs(),
+                }
+                if page_token:
+                    list_kwargs["pageToken"] = page_token
+                res = service.files().list(**list_kwargs).execute()
+                for item in res.get("files", []):
+                    if (item.get("md5Checksum") or "").lower() == md5_hex.lower():
+                        return item
+                page_token = res.get("nextPageToken")
+                if not page_token:
+                    break
+            return None
 
         return self._call_with_retry(_op)
 
@@ -376,7 +424,7 @@ class GoogleDriveService:
                 fileId=file_id,
                 body={"name": new_name},
                 fields="id, name",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
 
         res = self._call_with_retry(_op)
@@ -389,7 +437,7 @@ class GoogleDriveService:
             self.get_service().permissions().create(
                 fileId=file_id,
                 body={"type": "anyone", "role": "reader"},
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
 
         self._call_with_retry(_op)
@@ -436,7 +484,7 @@ class GoogleDriveService:
             return self.get_service().files().get(
                 fileId=file_id,
                 fields="id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, imageMediaMetadata",
-                supportsAllDrives=True,
+                supportsAllDrives=self.supports_all_drives,
             ).execute()
 
         result = self._call_with_retry(_op)
@@ -448,7 +496,10 @@ class GoogleDriveService:
     def get_file_stream(self, file_id: str, chunk_size: int = 1048576) -> Iterator[bytes]:
         """Yield raw file bytes from Google Drive using alt=media."""
         def _create_request() -> Any:
-            return self.get_service().files().get_media(fileId=file_id, supportsAllDrives=True)
+            return self.get_service().files().get_media(
+                fileId=file_id,
+                supportsAllDrives=self.supports_all_drives,
+            )
 
         request = self._call_with_retry(_create_request)
         buffer = io.BytesIO()
@@ -578,8 +629,7 @@ class GoogleDriveService:
                 "pageSize": page_size,
                 "fields": "nextPageToken, files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)",
                 "orderBy": "createdTime desc",
-                "supportsAllDrives": True,
-                "includeItemsFromAllDrives": True,
+                **self._list_drive_kwargs(),
             }
             if page_token:
                 kwargs["pageToken"] = page_token
@@ -610,8 +660,7 @@ class GoogleDriveService:
                 "pageSize": page_size,
                 "fields": "nextPageToken, files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)",
                 "orderBy": "createdTime desc",
-                "supportsAllDrives": True,
-                "includeItemsFromAllDrives": True,
+                **self._list_drive_kwargs(),
             }
             if page_token:
                 kwargs["pageToken"] = page_token
@@ -786,6 +835,11 @@ class GoogleDriveService:
     @staticmethod
     def ensure_web_compatible_video(file_path: str) -> str:
         """Convert HEVC/MOV/MKV/AVI videos to universal H.264/AAC MP4 (+faststart) if ffmpeg is installed."""
+        ext = Path(file_path).suffix.lower().lstrip(".")
+        video_exts = {"mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv", "3gp", "ts", "mts", "m2ts", "ogv", "mpeg", "mpg"}
+        if ext not in video_exts:
+            return file_path
+
         ffprobe = shutil.which("ffprobe")
         ffmpeg = shutil.which("ffmpeg")
         if not ffprobe or not ffmpeg:
@@ -797,8 +851,8 @@ class GoogleDriveService:
             text=True,
         )
         codec = probe.stdout.strip().lower()
-        ext = Path(file_path).suffix.lower().lstrip(".")
-        if not codec or (codec in {"vp8", "vp9", "av1"} and ext == "webm"):
+        image_codecs = {"mjpeg", "png", "webp", "bmp", "tiff", "gif", "avif"}
+        if not codec or codec in image_codecs or (codec in {"vp8", "vp9", "av1"} and ext == "webm"):
             return file_path
 
         fd, out_path = tempfile.mkstemp(suffix=".webm", prefix="gdrive_web_")
@@ -1012,14 +1066,55 @@ class GoogleDriveService:
                         entry.write(chunk)
         return dest_zip_path
 
+    def prepare_zip_download(
+        self,
+        file_ids: List[str],
+        zip_filename: str = "archive.zip",
+    ) -> Tuple[int, Dict[str, str], Iterator[bytes]]:
+        """Create a temporary ZIP of Drive files and return a streaming HTTP response tuple."""
+        safe_name = os.path.basename(zip_filename) or "archive.zip"
+        if not safe_name.lower().endswith(".zip"):
+            safe_name += ".zip"
+
+        fd, tmp_zip = tempfile.mkstemp(suffix=".zip", prefix="gdrive_zip_")
+        os.close(fd)
+        try:
+            self.create_zip_from_drive_files(file_ids, tmp_zip)
+            total_size = os.path.getsize(tmp_zip)
+        except Exception:
+            if os.path.exists(tmp_zip):
+                os.unlink(tmp_zip)
+            raise
+
+        headers = {
+            "Content-Type": "application/zip",
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Content-Length": str(total_size),
+        }
+
+        def _iter_zip() -> Iterator[bytes]:
+            try:
+                with open(tmp_zip, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                if os.path.exists(tmp_zip):
+                    os.unlink(tmp_zip)
+
+        return 200, headers, _iter_zip()
+
     def prepare_optimized_image(
         self,
         file_id: str,
         width: int = 0,
         quality: int = 85,
         fmt: str = "webp",
+        request_headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
-        """Resize/transcode an image via Pillow if available, else fall back to prepare_serve()."""
+        """Resize/transcode an image via Pillow with ETag and memory/disk caching, else fall back to prepare_serve()."""
         try:
             from PIL import Image  # type: ignore[import-not-found]
         except ImportError:
@@ -1036,6 +1131,42 @@ class GoogleDriveService:
             pil_format = fmt_norm.upper()
             out_mime = f"image/{fmt_norm}"
 
+            etag_seed = f"{file_id}:{meta.get('md5Checksum', '')}:{width}:{quality}:{fmt_norm}".encode("utf-8")
+            cache_key = hashlib.md5(etag_seed).hexdigest()
+            etag = f'"{cache_key}"'
+
+            headers_lower = {k.lower(): v for k, v in (request_headers or {}).items()}
+            if headers_lower.get("if-none-match", "").strip() == etag:
+                return 304, {"ETag": etag}, b""
+
+            with self._cache_lock:
+                cached = self._optimized_image_cache.get(cache_key)
+            if cached is not None and cached[0] == etag:
+                out_bytes = cached[1]
+                headers = {
+                    "Content-Type": out_mime,
+                    "Content-Length": str(len(out_bytes)),
+                    "Cache-Control": "public, max-age=86400",
+                    "ETag": etag,
+                    "X-Cache": "HIT",
+                }
+                return 200, headers, out_bytes
+
+            if self._image_cache_dir:
+                disk_path = Path(self._image_cache_dir) / f"{cache_key}.{fmt_norm}"
+                if disk_path.is_file():
+                    out_bytes = disk_path.read_bytes()
+                    with self._cache_lock:
+                        self._optimized_image_cache[cache_key] = (etag, out_bytes)
+                    headers = {
+                        "Content-Type": out_mime,
+                        "Content-Length": str(len(out_bytes)),
+                        "Cache-Control": "public, max-age=86400",
+                        "ETag": etag,
+                        "X-Cache": "HIT",
+                    }
+                    return 200, headers, out_bytes
+
             raw_bytes = b"".join(self.get_file_stream(file_id))
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 if width > 0 and getattr(img, "width", 0) > 0:
@@ -1050,12 +1181,102 @@ class GoogleDriveService:
                 img.save(out_buf, **save_kwargs)
                 out_bytes = out_buf.getvalue()
 
+            with self._cache_lock:
+                self._optimized_image_cache[cache_key] = (etag, out_bytes)
+            if self._image_cache_dir:
+                Path(self._image_cache_dir).mkdir(parents=True, exist_ok=True)
+                (Path(self._image_cache_dir) / f"{cache_key}.{fmt_norm}").write_bytes(out_bytes)
+
             headers = {
                 "Content-Type": out_mime,
                 "Content-Length": str(len(out_bytes)),
                 "Cache-Control": "public, max-age=86400",
+                "ETag": etag,
+                "X-Cache": "MISS",
             }
             return 200, headers, out_bytes
 
-        status, headers, body_iter = self.prepare_serve(file_id)
+        if request_headers is not None:
+            status, headers, body_iter = self.prepare_serve(file_id, request_headers=request_headers)
+        else:
+            status, headers, body_iter = self.prepare_serve(file_id)
         return status, headers, b"".join(body_iter)
+
+    def watch_file(
+        self,
+        file_id: str,
+        webhook_url: str,
+        channel_id: Optional[str] = None,
+        token: Optional[str] = None,
+        expiration_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Subscribe to push notifications for changes to a specific file."""
+        cid = channel_id or str(uuid.uuid4())
+        body: Dict[str, Any] = {
+            "id": cid,
+            "type": "web_hook",
+            "address": webhook_url,
+        }
+        if token is not None:
+            body["token"] = token
+        if expiration_ms is not None:
+            body["expiration"] = str(expiration_ms)
+
+        def _op() -> Dict[str, Any]:
+            return self.get_service().files().watch(
+                fileId=file_id,
+                body=body,
+                supportsAllDrives=self.supports_all_drives,
+            ).execute()
+
+        return self._call_with_retry(_op)
+
+    def watch_changes(
+        self,
+        webhook_url: str,
+        page_token: Optional[str] = None,
+        channel_id: Optional[str] = None,
+        token: Optional[str] = None,
+        expiration_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Subscribe to push notifications for all Drive changes starting at page_token."""
+        cid = channel_id or str(uuid.uuid4())
+        body: Dict[str, Any] = {
+            "id": cid,
+            "type": "web_hook",
+            "address": webhook_url,
+        }
+        if token is not None:
+            body["token"] = token
+        if expiration_ms is not None:
+            body["expiration"] = str(expiration_ms)
+
+        def _op() -> Dict[str, Any]:
+            service = self.get_service()
+            resolved_token = page_token
+            if not resolved_token:
+                start_kwargs: Dict[str, Any] = {"supportsAllDrives": self.supports_all_drives}
+                if self.shared_drive_id:
+                    start_kwargs["driveId"] = self.shared_drive_id
+                resolved_token = service.changes().getStartPageToken(**start_kwargs).execute().get("startPageToken")
+
+            watch_kwargs: Dict[str, Any] = {
+                "pageToken": resolved_token,
+                "body": body,
+                "supportsAllDrives": self.supports_all_drives,
+                "includeItemsFromAllDrives": self.supports_all_drives,
+            }
+            if self.shared_drive_id:
+                watch_kwargs["driveId"] = self.shared_drive_id
+            return service.changes().watch(**watch_kwargs).execute()
+
+        return self._call_with_retry(_op)
+
+    def stop_channel(self, channel_id: str, resource_id: str) -> None:
+        """Stop an active push notification webhook channel."""
+        def _op() -> None:
+            self.get_service().channels().stop(
+                body={"id": channel_id, "resourceId": resource_id}
+            ).execute()
+
+        self._call_with_retry(_op)

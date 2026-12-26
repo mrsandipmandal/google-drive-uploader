@@ -307,7 +307,8 @@ class GoogleDriveServiceTest extends TestCase
             $deduped = $service1->uploadFile($tmpFile, 'Uploads', true, 'hello.txt', null, true);
             $this->assertSame('existing_1', $deduped->getId());
             $this->assertCount(2, $history1);
-            $this->assertStringContainsString($expectedMd5, urldecode($history1[1]['request']->getUri()->getQuery()));
+            $this->assertSame($expectedMd5, $deduped->getMd5Checksum());
+            $this->assertStringNotContainsString('md5Checksum =', urldecode($history1[1]['request']->getUri()->getQuery()));
 
             // Case 2: uploadFile with onProgress callback
             $history2 = [];
@@ -684,6 +685,223 @@ class GoogleDriveServiceTest extends TestCase
                 unlink($cacheFile);
             }
         }
+    }
+
+    public function testSetSharedDriveConfiguresListAndMutationQueries(): void
+    {
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'files' => [['id' => 'f1', 'name' => 'doc.txt']],
+                'nextPageToken' => null,
+            ])),
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'f1',
+                'name' => 'doc.txt',
+            ])),
+            new Response(204),
+        ], $history);
+
+        $this->assertTrue($service->isSupportsAllDrives());
+        $this->assertNull($service->getSharedDriveId());
+
+        $ret = $service->setSharedDrive('0ADrive123', true);
+        $this->assertSame($service, $ret);
+        $this->assertTrue($service->isSupportsAllDrives());
+        $this->assertSame('0ADrive123', $service->getSharedDriveId());
+
+        $searchRes = $service->searchFiles('doc');
+        $this->assertCount(1, $searchRes['files']);
+        $searchQuery = $history[0]['request']->getUri()->getQuery();
+        $this->assertStringContainsString('supportsAllDrives=true', $searchQuery);
+        $this->assertStringContainsString('includeItemsFromAllDrives=true', $searchQuery);
+        $this->assertStringContainsString('driveId=0ADrive123', $searchQuery);
+        $this->assertStringContainsString('corpora=drive', $searchQuery);
+
+        $service->setSharedDrive(null, false);
+        $this->assertFalse($service->isSupportsAllDrives());
+        $this->assertNull($service->getSharedDriveId());
+
+        $service->renameFile('f1', 'renamed.txt');
+        $renameQuery = $history[1]['request']->getUri()->getQuery();
+        $this->assertStringContainsString('supportsAllDrives=false', $renameQuery);
+
+        $service->deleteFile('f1');
+        $deleteQuery = $history[2]['request']->getUri()->getQuery();
+        $this->assertStringContainsString('supportsAllDrives=false', $deleteQuery);
+    }
+
+    public function testServeZipStreamsValidZipArchive(): void
+    {
+        if (!class_exists('ZipArchive')) {
+            $this->markTestSkipped('ZipArchive extension is not available.');
+        }
+
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'z1',
+                'name' => 'alpha.txt',
+                'mimeType' => 'text/plain',
+            ])),
+            new Response(200, ['Content-Type' => 'text/plain'], 'ALPHA'),
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'z2',
+                'name' => 'beta.txt',
+                'mimeType' => 'text/plain',
+            ])),
+            new Response(200, ['Content-Type' => 'text/plain'], 'BETA'),
+        ], $history);
+
+        ob_start();
+        $service->serveZip(['z1', 'z2'], 'bundle.zip');
+        $zipBytes = ob_get_clean();
+
+        $this->assertNotEmpty($zipBytes);
+        $tmpZip = tempnam(sys_get_temp_dir(), 'serve_zip_') . '.zip';
+        file_put_contents($tmpZip, $zipBytes);
+
+        try {
+            $zip = new \ZipArchive();
+            $this->assertTrue($zip->open($tmpZip) === true);
+            $this->assertSame('ALPHA', $zip->getFromName('alpha.txt'));
+            $this->assertSame('BETA', $zip->getFromName('beta.txt'));
+            $zip->close();
+        } finally {
+            if (file_exists($tmpZip)) {
+                unlink($tmpZip);
+            }
+        }
+    }
+
+    public function testSetImageCacheDirAndEtagNotModified(): void
+    {
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagewebp')) {
+            $this->markTestSkipped('GD with WebP support is not available.');
+        }
+
+        $im = imagecreatetruecolor(60, 30);
+        ob_start();
+        imagepng($im);
+        $pngBytes = ob_get_clean();
+        imagedestroy($im);
+
+        $fileId = 'img_custom_' . uniqid();
+        $md5 = md5($pngBytes);
+        $customDir = sys_get_temp_dir() . '/gdrive_custom_cache_' . uniqid();
+        $expectedCacheFile = $customDir . '/' . sha1($fileId . '|' . $md5 . '|30|75|webp') . '.webp';
+
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => $fileId,
+                'name' => 'custom.png',
+                'mimeType' => 'image/png',
+                'size' => (string) strlen($pngBytes),
+                'md5Checksum' => $md5,
+            ])),
+            new Response(200, ['Content-Type' => 'image/png'], $pngBytes),
+        ], $history);
+
+        $service->setImageCacheDir($customDir);
+
+        $prevIfNoneMatch = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
+        try {
+            ob_start();
+            $service->serveOptimizedImage($fileId, 30, 75, 'webp');
+            $firstOut = ob_get_clean();
+
+            $this->assertNotEmpty($firstOut);
+            $this->assertFileExists($expectedCacheFile);
+            $this->assertCount(2, $history);
+
+            // Second call hits custom cache directory
+            ob_start();
+            $service->serveOptimizedImage($fileId, 30, 75, 'webp');
+            $secondOut = ob_get_clean();
+
+            $this->assertSame($firstOut, $secondOut);
+            $this->assertCount(2, $history);
+
+            // Matching ETag returns empty body (304 Not Modified) without API calls
+            $_SERVER['HTTP_IF_NONE_MATCH'] = '"' . md5("{$fileId}:30:75:webp") . '"';
+            ob_start();
+            $service->serveOptimizedImage($fileId, 30, 75, 'webp');
+            $notModifiedOut = ob_get_clean();
+
+            $this->assertSame('', $notModifiedOut);
+            $this->assertCount(2, $history);
+        } finally {
+            if ($prevIfNoneMatch === null) {
+                unset($_SERVER['HTTP_IF_NONE_MATCH']);
+            } else {
+                $_SERVER['HTTP_IF_NONE_MATCH'] = $prevIfNoneMatch;
+            }
+            if (file_exists($expectedCacheFile)) {
+                unlink($expectedCacheFile);
+            }
+            if (is_dir($customDir)) {
+                @rmdir($customDir);
+            }
+        }
+    }
+
+    public function testWatchFileWatchChangesAndStopChannel(): void
+    {
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'chan-1',
+                'resourceId' => 'res-1',
+                'resourceUri' => 'https://www.googleapis.com/drive/v3/files/file1',
+                'expiration' => '1800000000000',
+                'token' => 'secret-tok',
+            ])),
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'startPageToken' => '42',
+            ])),
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'chan-2',
+                'resourceId' => 'res-2',
+                'resourceUri' => 'https://www.googleapis.com/drive/v3/changes',
+                'expiration' => '1800000000000',
+            ])),
+            new Response(204),
+        ], $history);
+
+        $fileChannel = $service->watchFile('file1', 'https://example.com/webhook', 'chan-1', 'secret-tok', 1800000000000);
+        $this->assertSame('chan-1', $fileChannel['id']);
+        $this->assertSame('res-1', $fileChannel['resourceId']);
+        $this->assertSame('secret-tok', $fileChannel['token']);
+
+        $watchReqBody = json_decode((string) $history[0]['request']->getBody(), true);
+        $this->assertSame('web_hook', $watchReqBody['type']);
+        $this->assertSame('https://example.com/webhook', $watchReqBody['address']);
+        $this->assertSame('chan-1', $watchReqBody['id']);
+
+        $changesChannel = $service->watchChanges('https://example.com/changes', null, 'chan-2');
+        $this->assertSame('chan-2', $changesChannel['id']);
+        $this->assertSame('res-2', $changesChannel['resourceId']);
+        $this->assertSame('42', $changesChannel['pageToken']);
+
+        $service->stopChannel('chan-1', 'res-1');
+        $stopReqBody = json_decode((string) $history[3]['request']->getBody(), true);
+        $this->assertSame('chan-1', $stopReqBody['id']);
+        $this->assertSame('res-1', $stopReqBody['resourceId']);
+        $this->assertCount(4, $history);
+    }
+
+    public function testCliHelpExitsZero(): void
+    {
+        $binPath = __DIR__ . '/../bin/open-gdrive';
+        $this->assertFileExists($binPath);
+
+        $output = [];
+        $exitCode = 1;
+        exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($binPath) . ' --help', $output, $exitCode);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('open-gdrive', implode("\n", $output));
     }
 
     private function getServiceWithMockResponses(array $responses, array &$history): GoogleDriveService

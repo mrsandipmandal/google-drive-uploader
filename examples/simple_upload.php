@@ -224,6 +224,9 @@ HTML;
                     'preview_link' => $drive->getPreviewLink($file->getId()),
                     'thumbnail_link' => $drive->getThumbnailLink($file->getId(), 300),
                 ]);
+            } catch (\Throwable $e) {
+                http_response_code(500);
+                echo json_encode(['error' => $e->getMessage()]);
             } finally {
                 if (isset($convertedPath) && $convertedPath !== $tmpFile && file_exists($convertedPath)) {
                     unlink($convertedPath);

@@ -113,12 +113,9 @@ jobs:
           skip-existing: true
 
   publish-npm:
-    name: Publish to npm (Trusted Publisher)
+    name: Publish to npm
     needs: publish
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,9 +125,14 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
       - name: Build & Publish npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm install -g npm@latest
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not set; skipping CI npm publish (use local npm publish)."
+            exit 0
+          fi
           cd packages/node
           npm install
           npm run build
-          npm publish --provenance --access public
+          npm publish --access public

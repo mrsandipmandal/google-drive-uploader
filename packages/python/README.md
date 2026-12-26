@@ -21,6 +21,16 @@ pip install Pillow fastapi
 
 ---
 
+## Latest Updates (v1.3.0)
+
+- **Google Shared Drives (Team Drives) Support (`set_shared_drive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
+- **Optimized Image Caching (`set_image_cache_dir`)**: Deterministic `ETag` (`304 Not Modified`), memory/disk cache, and `X-Cache: HIT|MISS` headers in `prepare_optimized_image()`.
+- **Streaming HTTP ZIP Download (`prepare_zip_download`)**: Returns `(200, headers, chunk_iterator)` for `application/zip` streaming with automatic temp-file cleanup.
+- **Built-in CLI (`open-gdrive`)**: Run `open-gdrive quota`, `search`, `upload`, and `sync --prune` directly from the terminal.
+- **Drive Push Webhooks (`watch_file` / `watch_changes` / `stop_channel`)**: Subscribe to real-time Google Drive change notifications.
+
+---
+
 ## Features
 
 ### Authentication & Performance
@@ -221,12 +231,16 @@ def serve_cdn(public_id: str, request: Request, token: str = "", w: int = 0, thu
 | `trash_file(file_id)` / `restore_file(file_id)` | Soft-delete to Trash or restore from Trash |
 | `delete_file(file_id)` | Permanently delete a file |
 | `set_public_permissions(file_id)` | Grant `anyone` read access |
+| `set_shared_drive(drive_id=None, supports_all_drives=True)` | Enable Shared Drives (Team Drives) & optionally scope to a `drive_id` |
 | `set_metadata_cache_ttl(seconds)` / `clear_metadata_cache(file_id=None)` | Configure or clear in-memory metadata cache |
+| `set_image_cache_dir(cache_dir)` | Configure disk cache directory for `prepare_optimized_image()` |
 | `get_file_metadata(file_id)` | Fetch `id, name, mimeType, size, md5Checksum, thumbnailLink, videoMediaMetadata` |
 | `get_file_stream(file_id, chunk_size=1048576)` | Yield file bytes via `alt=media` |
 | `download_file(file_id, dest_path)` | Stream Drive file to local disk |
 | `export_file(file_id, export_mime_type, dest_path=None)` | Export Google Workspace Docs/Sheets/Slides to target MIME type |
 | `create_zip_from_drive_files(file_ids, dest_zip_path)` | Download multiple Drive files into a local ZIP archive |
+| `prepare_zip_download(file_ids, zip_filename="archive.zip")` | Return `(200, headers, chunk_iterator)` for streaming HTTP ZIP downloads |
+| `watch_file(file_id, webhook_url, ...)` / `watch_changes(webhook_url, ...)` / `stop_channel(channel_id, resource_id)` | Subscribe to or stop Google Drive push webhook channels |
 | `prepare_serve(file_id, download=False, block_direct_visit=False, request_headers=None)` | Return `(status, headers, iterator)` with `206 Range` & `ETag` |
 | `prepare_hybrid_serve(drive_file_id, local_path=None, download=False, ...)` | Serve from local disk if present, else fall back to Drive |
 | `prepare_thumbnail(file_id, width=400)` | Proxy Drive thumbnail as `(status, headers, bytes)` |

@@ -35,6 +35,9 @@
             "Open\\GoogleDrive\\": "src/"
         }
     },
+    "bin": [
+        "bin/open-gdrive"
+    ],
     "minimum-stability": "stable",
     "prefer-stable": true,
     "require-dev": {

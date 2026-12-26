@@ -1,0 +1,181 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use Open\GoogleDrive\GoogleDriveService;
+
+$autoloadPaths = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../../../autoload.php',
+];
+
+$autoloaded = false;
+foreach ($autoloadPaths as $autoloadPath) {
+    if (file_exists($autoloadPath)) {
+        require $autoloadPath;
+        $autoloaded = true;
+        break;
+    }
+}
+
+if (!$autoloaded) {
+    fwrite(STDERR, "Error: Composer autoload.php not found. Run 'composer install' first.\n");
+    exit(1);
+}
+
+function printUsage(): void
+{
+    $help = <<<TEXT
+open-gdrive - Google Drive Uploader CLI
+
+Usage:
+  open-gdrive <command> [arguments] [options]
+
+Commands:
+  quota                               Show Drive storage quota
+  search <query>                      Search files in Google Drive
+  upload <file> <folder>              Upload a local file to a Drive folder
+  sync <localDir> <remoteFolder>      Sync a local directory to a Drive folder
+
+Options:
+  --credentials=<path>   Path to Google credentials.json (or GDRIVE_CREDENTIALS_PATH env)
+  --token=<path>         Path to OAuth token.json (or GDRIVE_TOKEN_PATH env)
+  --drive-id=<id>        Optional Shared Drive ID
+  --prune                (sync only) Delete local files after verified MD5 upload
+  -h, --help             Show this help message
+
+TEXT;
+    fwrite(STDOUT, $help);
+}
+
+function formatBytes(int $bytes): string
+{
+    if ($bytes <= 0) {
+        return '0 B';
+    }
+    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    $pow = min((int) floor(log($bytes, 1024)), count($units) - 1);
+    return sprintf('%.2f %s', $bytes / (1024 ** $pow), $units[$pow]);
+}
+
+$args = array_slice($argv, 1);
+$positional = [];
+$credentialsPath = getenv('GDRIVE_CREDENTIALS_PATH') ?: '';
+$tokenPath = getenv('GDRIVE_TOKEN_PATH') ?: null;
+$driveId = null;
+$prune = false;
+
+foreach ($args as $arg) {
+    if ($arg === '-h' || $arg === '--help') {
+        printUsage();
+        exit(0);
+    } elseif (strpos($arg, '--credentials=') === 0) {
+        $credentialsPath = substr($arg, strlen('--credentials='));
+    } elseif (strpos($arg, '--token=') === 0) {
+        $tokenPath = substr($arg, strlen('--token='));
+    } elseif (strpos($arg, '--drive-id=') === 0) {
+        $driveId = substr($arg, strlen('--drive-id='));
+    } elseif ($arg === '--prune') {
+        $prune = true;
+    } elseif (strpos($arg, '--') === 0) {
+        fwrite(STDERR, "Unknown option: {$arg}\n");
+        exit(1);
+    } else {
+        $positional[] = $arg;
+    }
+}
+
+if (count($positional) === 0) {
+    printUsage();
+    exit(0);
+}
+
+$command = $positional[0];
+
+if ($credentialsPath === '' || !file_exists($credentialsPath)) {
+    fwrite(STDERR, "Error: Credentials file not found. Set GDRIVE_CREDENTIALS_PATH or pass --credentials=<path>.\n");
+    exit(1);
+}
+
+try {
+    $drive = new GoogleDriveService($credentialsPath, $tokenPath ?: null);
+    if ($driveId !== null && $driveId !== '') {
+        $drive->setSharedDrive($driveId, true);
+    }
+
+    switch ($command) {
+        case 'quota':
+            $quota = $drive->getStorageQuota();
+            fwrite(STDOUT, sprintf(
+                "Limit: %s (%d bytes)\nUsage: %s (%d bytes)\nDrive: %s (%d bytes)\nFree:  %s (%d bytes)\n",
+                formatBytes($quota['limit']),
+                $quota['limit'],
+                formatBytes($quota['usage']),
+                $quota['usage'],
+                formatBytes($quota['usageInDrive']),
+                $quota['usageInDrive'],
+                formatBytes($quota['freeBytes']),
+                $quota['freeBytes']
+            ));
+            exit(0);
+
+        case 'search':
+            if (!isset($positional[1]) || $positional[1] === '') {
+                fwrite(STDERR, "Usage: open-gdrive search <query>\n");
+                exit(1);
+            }
+            $result = $drive->searchFiles($positional[1]);
+            foreach ($result['files'] as $file) {
+                fwrite(STDOUT, sprintf(
+                    "%s\t%s\t%s\t%s\n",
+                    $file->getId(),
+                    $file->getName(),
+                    $file->getMimeType() ?: '-',
+                    $file->getSize() !== null ? formatBytes((int) $file->getSize()) : '-'
+                ));
+            }
+            exit(0);
+
+        case 'upload':
+            if (!isset($positional[1], $positional[2])) {
+                fwrite(STDERR, "Usage: open-gdrive upload <file> <folder>\n");
+                exit(1);
+            }
+            $localFile = $positional[1];
+            $remoteFolder = $positional[2];
+            if (!is_file($localFile)) {
+                fwrite(STDERR, "Error: Local file not found: {$localFile}\n");
+                exit(1);
+            }
+            $uploaded = $drive->uploadFile($localFile, $remoteFolder);
+            fwrite(STDOUT, sprintf(
+                "Uploaded: %s (ID: %s)\n",
+                $uploaded->getName(),
+                $uploaded->getId()
+            ));
+            exit(0);
+
+        case 'sync':
+            if (!isset($positional[1], $positional[2])) {
+                fwrite(STDERR, "Usage: open-gdrive sync <localDir> <remoteFolder> [--prune]\n");
+                exit(1);
+            }
+            $stats = $drive->syncDirectory($positional[1], $positional[2], $prune);
+            fwrite(STDOUT, sprintf(
+                "Synced: %d, Pruned: %d, Failed: %d\n",
+                $stats['synced'],
+                $stats['pruned'],
+                count($stats['failed'])
+            ));
+            exit(count($stats['failed']) > 0 ? 1 : 0);
+
+        default:
+            fwrite(STDERR, "Unknown command: {$command}\n");
+            printUsage();
+            exit(1);
+    }
+} catch (\Throwable $e) {
+    fwrite(STDERR, "Error: {$e->getMessage()}\n");
+    exit(1);
+}

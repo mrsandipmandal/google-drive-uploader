@@ -21,6 +21,17 @@ npm install sharp
 
 ---
 
+## Latest Updates (v1.3.0)
+
+- **Google Shared Drives (Team Drives) Support (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
+- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304 Not Modified`), memory/disk cache, and `X-Cache: HIT|MISS` headers in `serveOptimizedImage()`.
+- **Web-Standard Handler (`createWebMediaHandler`)**: Drop-in Web `Request`/`Response` handler for **Next.js App Router**, **Hono**, and **Bun** (`403`, `404`, `304`, `206 Range`, `?thumb=1`, `?download=1`).
+- **Streaming HTTP ZIP Download (`serveZip`)**: Stream multi-file PKZIP archives directly over HTTP (`application/zip`) from memory with zero temp files.
+- **Built-in CLI (`open-gdrive`)**: Run `npx open-gdrive quota`, `search`, `upload`, and `sync --prune` directly from the terminal.
+- **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**: Subscribe to real-time Google Drive change notifications.
+
+---
+
 ## Features
 
 ### Authentication & Performance
@@ -218,12 +229,17 @@ app.get('/cdn/:id.:ext', async (req, res) => {
 | `trashFile(fileId)` / `restoreFile(fileId)` | Soft-delete to Trash or restore from Trash |
 | `deleteFile(fileId)` | Permanently delete a file |
 | `setPublicPermissions(fileId)` | Grant `anyone` read access |
+| `setSharedDrive(driveId?, supportsAllDrives?)` | Enable Shared Drives (Team Drives) & optionally scope to a `driveId` |
 | `setMetadataCacheTtl(seconds)` / `clearMetadataCache(fileId?)` | Configure or clear in-memory metadata cache |
+| `setImageCacheDir(dir)` | Configure disk cache directory for `serveOptimizedImage()` |
 | `getFileMetadata(fileId)` | Fetch `id, name, mimeType, size, md5Checksum, thumbnailLink, videoMediaMetadata` |
 | `getFileStream(fileId, rangeHeader?)` | Get Node `Readable` stream via `alt=media` |
 | `downloadFile(fileId, destPath)` | Stream Drive file to local disk |
 | `exportFile(fileId, exportMimeType, destPath?)` | Export Google Workspace Docs/Sheets/Slides to target MIME type |
 | `createZipFromDriveFiles(fileIds, destZipPath)` | Bundle multiple Drive files into a local ZIP archive |
+| `serveZip(fileIds, res, zipFilename?)` | Stream multiple Drive files directly as an HTTP ZIP download |
+| `watchFile(fileId, webhookUrl, ...)` / `watchChanges(webhookUrl, ...)` / `stopChannel(channelId, resourceId)` | Subscribe to or stop Google Drive push webhook channels |
+| `createWebMediaHandler(drive, lookupFileId, options?)` | Web `Request`/`Response` handler for Next.js App Router / Hono / Bun |
 | `serveFile(fileId, req, res, options?)` | Stream to HTTP client with `206 Range` & `ETag` |
 | `serveHybrid(driveFileId, localPath, req, res, options?)` | Serve from local disk if present, else fall back to Drive |
 | `serveThumbnail(fileId, res, width?)` | Proxy Drive thumbnail to HTTP client |

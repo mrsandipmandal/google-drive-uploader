@@ -25,6 +25,9 @@ class GoogleDriveService
     private $isServiceAccount = false;
     private $metadataCache = [];
     private $metadataCacheTtl = 300;
+    private bool $supportsAllDrives = true;
+    private ?string $sharedDriveId = null;
+    private ?string $imageCacheDir = null;
 
     /**
      * @param string      $credentialsPath Path to credentials.json (OAuth2 or Service Account)
@@ -60,6 +63,43 @@ class GoogleDriveService
     public function isServiceAccount(): bool
     {
         return $this->isServiceAccount;
+    }
+
+    /**
+     * Configure Shared Drive (Team Drive) support and optional drive scoping.
+     */
+    public function setSharedDrive(?string $driveId = null, bool $supportsAllDrives = true): self
+    {
+        $this->sharedDriveId = ($driveId !== null && $driveId !== '') ? $driveId : null;
+        $this->supportsAllDrives = $supportsAllDrives;
+        return $this;
+    }
+
+    /**
+     * Whether Shared Drives (supportsAllDrives) are enabled.
+     */
+    public function isSupportsAllDrives(): bool
+    {
+        return $this->supportsAllDrives;
+    }
+
+    /**
+     * Get the configured Shared Drive ID, if any.
+     */
+    public function getSharedDriveId(): ?string
+    {
+        return $this->sharedDriveId;
+    }
+
+    /**
+     * Set a custom directory for caching transcoded images in serveOptimizedImage().
+     */
+    public function setImageCacheDir(?string $dir): self
+    {
+        $this->imageCacheDir = ($dir !== null && $dir !== '')
+            ? rtrim($dir, DIRECTORY_SEPARATOR)
+            : null;
+        return $this;
     }
 
     /**
@@ -191,7 +231,7 @@ class GoogleDriveService
                 $client->setDefer(true);
                 try {
                     $request = $service->files->create($fileMetadata, [
-                        'supportsAllDrives' => true,
+                        'supportsAllDrives' => $this->supportsAllDrives,
                         'fields' => 'id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
                     ]);
                     $media = new MediaFileUpload($client, $request, $mimeType, null, true, $chunkSizeBytes);
@@ -228,7 +268,7 @@ class GoogleDriveService
                     'data' => $content,
                     'mimeType' => $mimeType,
                     'uploadType' => 'multipart',
-                    'supportsAllDrives' => true,
+                    'supportsAllDrives' => $this->supportsAllDrives,
                     'fields' => 'id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata',
                 ]);
                 if ($onProgress !== null) {
@@ -477,12 +517,10 @@ class GoogleDriveService
                 $query .= " and '{$parentId}' in parents";
             }
 
-            $response = $service->files->listFiles([
+            $response = $service->files->listFiles($this->buildListParams([
                 'q' => $query,
                 'fields' => 'files(id, name)',
-                'includeItemsFromAllDrives' => true,
-                'supportsAllDrives' => true,
-            ]);
+            ]));
 
             $folders = $response->getFiles();
             if (count($folders) > 0) {
@@ -496,9 +534,14 @@ class GoogleDriveService
             ]);
             if ($parentId) {
                 $folderMetadata->setParents([$parentId]);
+            } elseif ($this->sharedDriveId !== null) {
+                $folderMetadata->setParents([$this->sharedDriveId]);
             }
 
-            $folder = $service->files->create($folderMetadata, ['fields' => 'id']);
+            $folder = $service->files->create($folderMetadata, [
+                'fields' => 'id',
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
             return $folder->getId();
         });
     }
@@ -540,7 +583,9 @@ class GoogleDriveService
     public function deleteFile(string $fileId): void
     {
         $this->callWithRetry(function () use ($fileId) {
-            $this->getService()->files->delete($fileId);
+            $this->getService()->files->delete($fileId, [
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
         });
         $this->clearMetadataCache($fileId);
     }
@@ -558,7 +603,7 @@ class GoogleDriveService
             $fileMetadata = new Drive\DriveFile(['trashed' => true]);
             return $this->getService()->files->update($fileId, $fileMetadata, [
                 'fields' => 'id, name, trashed, parents, webViewLink, webContentLink',
-                'supportsAllDrives' => true,
+                'supportsAllDrives' => $this->supportsAllDrives,
             ]);
         });
         $this->clearMetadataCache($fileId);
@@ -578,7 +623,7 @@ class GoogleDriveService
             $fileMetadata = new Drive\DriveFile(['trashed' => false]);
             return $this->getService()->files->update($fileId, $fileMetadata, [
                 'fields' => 'id, name, trashed, parents, webViewLink, webContentLink',
-                'supportsAllDrives' => true,
+                'supportsAllDrives' => $this->supportsAllDrives,
             ]);
         });
         $this->clearMetadataCache($fileId);
@@ -599,7 +644,7 @@ class GoogleDriveService
             $service = $this->getService();
             $current = $service->files->get($fileId, [
                 'fields' => 'parents',
-                'supportsAllDrives' => true,
+                'supportsAllDrives' => $this->supportsAllDrives,
             ]);
             $previousParents = implode(',', $current->getParents() ?: []);
             $targetFolderId = $this->getOrCreateFolderPath($targetFolderPath);
@@ -607,7 +652,7 @@ class GoogleDriveService
             $params = [
                 'addParents' => $targetFolderId,
                 'fields' => 'id, name, parents, webViewLink, webContentLink',
-                'supportsAllDrives' => true,
+                'supportsAllDrives' => $this->supportsAllDrives,
             ];
             if ($previousParents !== '') {
                 $params['removeParents'] = $previousParents;
@@ -638,21 +683,33 @@ class GoogleDriveService
 
         return $this->callWithRetry(function () use ($md5, $folderName) {
             $service = $this->getService();
-            $query = "md5Checksum = '{$md5}' and trashed = false";
+            $query = "trashed = false and mimeType != 'application/vnd.google-apps.folder'";
             if ($folderName !== null && $folderName !== '') {
                 $folderId = $this->getOrCreateFolderPath($folderName);
                 $query .= " and '{$folderId}' in parents";
             }
 
-            $res = $service->files->listFiles([
-                'q' => $query,
-                'pageSize' => 1,
-                'fields' => 'files(id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata)',
-                'supportsAllDrives' => true,
-                'includeItemsFromAllDrives' => true,
-            ]);
-            $files = $res->getFiles();
-            return count($files) > 0 ? $files[0] : null;
+            $pageToken = null;
+            do {
+                $params = [
+                    'q' => $query,
+                    'pageSize' => 100,
+                    'fields' => 'nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, webViewLink, webContentLink, thumbnailLink, hasThumbnail, videoMediaMetadata)',
+                ];
+                if ($pageToken !== null) {
+                    $params['pageToken'] = $pageToken;
+                }
+                $res = $service->files->listFiles($this->buildListParams($params));
+                foreach ($res->getFiles() as $file) {
+                    $remoteMd5 = $file->getMd5Checksum();
+                    if ($remoteMd5 !== null && strcasecmp($remoteMd5, $md5) === 0) {
+                        return $file;
+                    }
+                }
+                $pageToken = $res->getNextPageToken();
+            } while ($pageToken !== null && $pageToken !== '');
+
+            return null;
         });
     }
 
@@ -672,7 +729,8 @@ class GoogleDriveService
             ]);
             
             return $this->getService()->files->update($fileId, $fileMetadata, [
-                'fields' => 'id, name, parents, webViewLink, webContentLink'
+                'fields' => 'id, name, parents, webViewLink, webContentLink',
+                'supportsAllDrives' => $this->supportsAllDrives,
             ]);
         });
         $this->clearMetadataCache($fileId);
@@ -689,7 +747,9 @@ class GoogleDriveService
                 'type' => 'anyone',
                 'role' => 'reader'
             ]);
-            $this->getService()->permissions->create($fileId, $permission);
+            $this->getService()->permissions->create($fileId, $permission, [
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
         });
         $this->clearMetadataCache($fileId);
     }
@@ -769,7 +829,7 @@ class GoogleDriveService
         $meta = $this->callWithRetry(function () use ($fileId) {
             return $this->getService()->files->get($fileId, [
                 'fields' => 'id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, imageMediaMetadata',
-                'supportsAllDrives' => true,
+                'supportsAllDrives' => $this->supportsAllDrives,
             ]);
         });
 
@@ -933,6 +993,55 @@ class GoogleDriveService
         }
 
         return $destZipPath;
+    }
+
+    /**
+     * Bundle multiple Google Drive files into a temporary ZIP archive and stream it
+     * directly as an HTTP attachment download.
+     *
+     * @param string[] $fileIds     Array of Google Drive file IDs
+     * @param string   $zipFilename Suggested filename for the downloaded ZIP
+     * @return void
+     * @throws Exception
+     */
+    public function serveZip(array $fileIds, string $zipFilename = 'archive.zip'): void
+    {
+        $tempZip = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR)
+            . DIRECTORY_SEPARATOR
+            . 'gdrive_zip_' . bin2hex(random_bytes(8)) . '.zip';
+
+        try {
+            $this->createZipFromDriveFiles($fileIds, $tempZip);
+            $size = filesize($tempZip);
+
+            if (!headers_sent()) {
+                header('Content-Type: application/zip');
+                header('Content-Disposition: attachment; filename="' . addslashes(basename($zipFilename)) . '"');
+                if ($size !== false) {
+                    header('Content-Length: ' . $size);
+                }
+            }
+
+            $handle = fopen($tempZip, 'rb');
+            if ($handle === false) {
+                throw new Exception("Unable to open temporary ZIP archive: {$tempZip}");
+            }
+            try {
+                while (!feof($handle)) {
+                    $chunk = fread($handle, 8192);
+                    if ($chunk === false || $chunk === '') {
+                        break;
+                    }
+                    echo $chunk;
+                }
+            } finally {
+                fclose($handle);
+            }
+        } finally {
+            if (file_exists($tempZip)) {
+                @unlink($tempZip);
+            }
+        }
     }
 
     /**
@@ -1166,6 +1275,15 @@ class GoogleDriveService
      */
     public function serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp'): void
     {
+        $etag = '"' . md5("{$fileId}:{$width}:{$quality}:{$format}") . '"';
+        if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim((string) $_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
+            if (!headers_sent()) {
+                http_response_code(304);
+                header('ETag: ' . $etag);
+            }
+            return;
+        }
+
         $meta = $this->getFileMetadata($fileId);
         $mimeType = (string) ($meta->getMimeType() ?: '');
 
@@ -1207,7 +1325,9 @@ class GoogleDriveService
         $outExt = $formatFnMap[$normalizedFormat]['ext'];
         $quality = max(0, min(100, $quality));
 
-        $cacheDir = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . '/gdrive_img_cache/';
+        $cacheDir = $this->imageCacheDir !== null
+            ? rtrim($this->imageCacheDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR
+            : rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . '/gdrive_img_cache/';
         if (!is_dir($cacheDir)) {
             @mkdir($cacheDir, 0775, true);
         }
@@ -1220,6 +1340,8 @@ class GoogleDriveService
                 header('Content-Type: ' . $outMime);
                 header('Content-Length: ' . filesize($cacheFile));
                 header('Cache-Control: public, max-age=86400');
+                header('ETag: ' . $etag);
+                header('X-Cache: HIT');
             }
             echo file_get_contents($cacheFile);
             return;
@@ -1268,6 +1390,8 @@ class GoogleDriveService
             header('Content-Type: ' . $outMime);
             header('Content-Length: ' . filesize($cacheFile));
             header('Cache-Control: public, max-age=86400');
+            header('ETag: ' . $etag);
+            header('X-Cache: MISS');
         }
         echo file_get_contents($cacheFile);
     }
@@ -1285,14 +1409,12 @@ class GoogleDriveService
         return $this->callWithRetry(function () use ($folderName, $pageSize) {
             $service = $this->getService();
             $folderId = $this->getOrCreateFolderPath($folderName);
-            $res = $service->files->listFiles([
+            $res = $service->files->listFiles($this->buildListParams([
                 'q' => "'{$folderId}' in parents and trashed = false",
                 'pageSize' => $pageSize,
                 'fields' => 'files(id, name, mimeType, size, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
                 'orderBy' => 'createdTime desc',
-                'supportsAllDrives' => true,
-                'includeItemsFromAllDrives' => true,
-            ]);
+            ]));
             return $res->getFiles();
         });
     }
@@ -1311,14 +1433,12 @@ class GoogleDriveService
         return $this->callWithRetry(function () use ($folderName, $pageSize, $pageToken) {
             $service = $this->getService();
             $folderId = $this->getOrCreateFolderPath($folderName);
-            $params = [
+            $params = $this->buildListParams([
                 'q' => "'{$folderId}' in parents and trashed = false",
                 'pageSize' => $pageSize,
                 'fields' => 'nextPageToken, files(id, name, mimeType, size, md5Checksum, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
                 'orderBy' => 'createdTime desc',
-                'supportsAllDrives' => true,
-                'includeItemsFromAllDrives' => true,
-            ];
+            ]);
             if ($pageToken !== null && $pageToken !== '') {
                 $params['pageToken'] = $pageToken;
             }
@@ -1348,13 +1468,11 @@ class GoogleDriveService
                 ? $query
                 : "fullText contains '" . str_replace("'", "\\'", $query) . "' and trashed = false";
 
-            $params = [
+            $params = $this->buildListParams([
                 'q' => $q,
                 'pageSize' => $pageSize,
                 'fields' => 'nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, hasThumbnail, thumbnailLink, videoMediaMetadata, createdTime)',
-                'supportsAllDrives' => true,
-                'includeItemsFromAllDrives' => true,
-            ];
+            ]);
             if ($pageToken !== null && $pageToken !== '') {
                 $params['pageToken'] = $pageToken;
             }
@@ -1389,6 +1507,164 @@ class GoogleDriveService
                 'freeBytes' => $freeBytes,
             ];
         });
+    }
+
+    /**
+     * Subscribe to push notifications (webhook) for changes to a specific Drive file.
+     *
+     * @param string      $fileId       Google Drive file ID to watch
+     * @param string      $webhookUrl   HTTPS callback URL receiving Drive push notifications
+     * @param string|null $channelId    Optional unique channel UUID (auto-generated if null)
+     * @param string|null $token        Optional verification token echoed in X-Goog-Channel-Token
+     * @param int|null    $expirationMs Optional Unix timestamp in milliseconds when channel expires
+     * @return array{id: ?string, resourceId: ?string, resourceUri: ?string, expiration: ?string, token: ?string}
+     * @throws Exception
+     */
+    public function watchFile(
+        string $fileId,
+        string $webhookUrl,
+        ?string $channelId = null,
+        ?string $token = null,
+        ?int $expirationMs = null
+    ): array {
+        return $this->callWithRetry(function () use ($fileId, $webhookUrl, $channelId, $token, $expirationMs) {
+            $channel = $this->buildChannel($webhookUrl, $channelId, $token, $expirationMs);
+            $res = $this->getService()->files->watch($fileId, $channel, [
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
+
+            return [
+                'id' => $res->getId(),
+                'resourceId' => $res->getResourceId(),
+                'resourceUri' => $res->getResourceUri(),
+                'expiration' => $res->getExpiration(),
+                'token' => $res->getToken(),
+            ];
+        });
+    }
+
+    /**
+     * Subscribe to push notifications (webhook) for Drive changes.
+     *
+     * @param string      $webhookUrl   HTTPS callback URL receiving Drive push notifications
+     * @param string|null $pageToken    Starting changes page token (fetched automatically if null)
+     * @param string|null $channelId    Optional unique channel UUID (auto-generated if null)
+     * @param string|null $token        Optional verification token echoed in X-Goog-Channel-Token
+     * @param int|null    $expirationMs Optional Unix timestamp in milliseconds when channel expires
+     * @return array{id: ?string, resourceId: ?string, resourceUri: ?string, expiration: ?string, token: ?string, pageToken: string}
+     * @throws Exception
+     */
+    public function watchChanges(
+        string $webhookUrl,
+        ?string $pageToken = null,
+        ?string $channelId = null,
+        ?string $token = null,
+        ?int $expirationMs = null
+    ): array {
+        return $this->callWithRetry(function () use ($webhookUrl, $pageToken, $channelId, $token, $expirationMs) {
+            $service = $this->getService();
+
+            if ($pageToken === null || $pageToken === '') {
+                $startParams = ['supportsAllDrives' => $this->supportsAllDrives];
+                if ($this->sharedDriveId !== null) {
+                    $startParams['driveId'] = $this->sharedDriveId;
+                }
+                $startRes = $service->changes->getStartPageToken($startParams);
+                $pageToken = (string) $startRes->getStartPageToken();
+            }
+
+            $channel = $this->buildChannel($webhookUrl, $channelId, $token, $expirationMs);
+            $watchParams = [
+                'supportsAllDrives' => $this->supportsAllDrives,
+                'includeItemsFromAllDrives' => $this->supportsAllDrives,
+            ];
+            if ($this->sharedDriveId !== null) {
+                $watchParams['driveId'] = $this->sharedDriveId;
+            }
+
+            $res = $service->changes->watch($pageToken, $channel, $watchParams);
+
+            return [
+                'id' => $res->getId(),
+                'resourceId' => $res->getResourceId(),
+                'resourceUri' => $res->getResourceUri(),
+                'expiration' => $res->getExpiration(),
+                'token' => $res->getToken(),
+                'pageToken' => $pageToken,
+            ];
+        });
+    }
+
+    /**
+     * Stop an active Drive push notification channel.
+     *
+     * @param string $channelId  Channel ID returned by watchFile() or watchChanges()
+     * @param string $resourceId Resource ID returned by watchFile() or watchChanges()
+     * @return void
+     * @throws Exception
+     */
+    public function stopChannel(string $channelId, string $resourceId): void
+    {
+        $this->callWithRetry(function () use ($channelId, $resourceId) {
+            $channel = new Drive\Channel();
+            $channel->setId($channelId);
+            $channel->setResourceId($resourceId);
+            $this->getService()->channels->stop($channel);
+        });
+    }
+
+    /**
+     * Build common listFiles parameters with Shared Drive support.
+     *
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function buildListParams(array $params): array
+    {
+        $params['supportsAllDrives'] = $this->supportsAllDrives;
+        $params['includeItemsFromAllDrives'] = $this->supportsAllDrives;
+
+        if ($this->sharedDriveId !== null) {
+            $params['driveId'] = $this->sharedDriveId;
+            $params['corpora'] = 'drive';
+        }
+
+        return $params;
+    }
+
+    /**
+     * Build a Google Drive push notification Channel object.
+     */
+    private function buildChannel(
+        string $webhookUrl,
+        ?string $channelId = null,
+        ?string $token = null,
+        ?int $expirationMs = null
+    ): Drive\Channel {
+        $channel = new Drive\Channel();
+        $channel->setId(($channelId !== null && $channelId !== '') ? $channelId : self::generateUuidV4());
+        $channel->setType('web_hook');
+        $channel->setAddress($webhookUrl);
+
+        if ($token !== null && $token !== '') {
+            $channel->setToken($token);
+        }
+        if ($expirationMs !== null) {
+            $channel->setExpiration((string) $expirationMs);
+        }
+
+        return $channel;
+    }
+
+    /**
+     * Generate a random UUID v4 string.
+     */
+    private static function generateUuidV4(): string
+    {
+        $data = random_bytes(16);
+        $data[6] = chr((ord($data[6]) & 0x0f) | 0x40);
+        $data[8] = chr((ord($data[8]) & 0x3f) | 0x80);
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
     }
 
     /**
@@ -1598,24 +1874,30 @@ class GoogleDriveService
             return $filePath;
         }
 
+        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        $videoExts = ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'flv', 'wmv', '3gp', 'ts', 'mts', 'm2ts', 'ogv', 'mpeg', 'mpg'];
+        if (!in_array($ext, $videoExts, true)) {
+            return $filePath;
+        }
+
         $ffprobe = trim((string) @shell_exec('command -v ffprobe'));
         $ffmpeg = trim((string) @shell_exec('command -v ffmpeg'));
         if ($ffprobe === '' || $ffmpeg === '') {
             return $filePath;
         }
 
-        $codec = trim((string) @shell_exec(
+        $codec = strtolower(trim((string) @shell_exec(
             $ffprobe . ' -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 '
             . escapeshellarg($filePath) . ' 2>/dev/null'
-        ));
-        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        )));
         $webCodecs = ['vp8', 'vp9', 'av1'];
         $webContainers = ['webm'];
+        $imageCodecs = ['mjpeg', 'png', 'webp', 'bmp', 'tiff', 'gif', 'avif'];
 
-        if (in_array($codec, $webCodecs, true) && in_array($ext, $webContainers, true)) {
+        if ($codec === '' || in_array($codec, $imageCodecs, true)) {
             return $filePath;
         }
-        if ($codec === '') {
+        if (in_array($codec, $webCodecs, true) && in_array($ext, $webContainers, true)) {
             return $filePath;
         }
 

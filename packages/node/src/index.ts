@@ -12,3 +12,9 @@ export {
   type ExpressMediaHandlerOptions,
   type FileIdLookup,
 } from './express.js';
+export {
+  createWebMediaHandler,
+  type WebFileIdLookup,
+  type WebMediaHandlerContext,
+  type WebMediaHandlerOptions,
+} from './web.js';
