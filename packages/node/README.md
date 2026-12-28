@@ -2,9 +2,10 @@
 
 [![npm version](https://img.shields.io/npm/v/open-google-drive-uploader.svg?style=flat-square)](https://www.npmjs.com/package/open-google-drive-uploader)
 [![npm downloads](https://img.shields.io/npm/dw/open-google-drive-uploader.svg?style=flat-square)](https://www.npmjs.com/package/open-google-drive-uploader)
+[![CI](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](https://github.com/mrsandipmandal/google-drive-uploader/blob/master/LICENSE)
 
-A production-ready, self-healing Google Drive Uploader, Cloud Sync & Media Proxy for **Node.js (18+)** and **TypeScript**.
+A production-ready, self-healing Google Drive Uploader, Cloud Sync & Media Proxy for **Node.js (18+)** and **TypeScript** — part of the multi-language [Google Drive Uploader](https://github.com/mrsandipmandal/google-drive-uploader) suite (**PHP**, **Python**, **Node.js** with shared `token.json` compatibility).
 
 Upload images, videos, audio, PDFs, and documents **privately** to Google Drive, sync entire local server directories with zero downtime, and serve, optimize, or download files through your own clean domain URLs (e.g. `https://example.com/media/543255100246635.jpg?token=...`) **without exposing `drive.google.com` links** and with **0 bytes** of media stored on your server.
 
@@ -21,14 +22,24 @@ npm install sharp
 
 ---
 
-## Latest Updates (v1.3.0)
+## Latest Updates (v1.4.0)
 
-- **Google Shared Drives (Team Drives) Support (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
-- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304 Not Modified`), memory/disk cache, and `X-Cache: HIT|MISS` headers in `serveOptimizedImage()`.
-- **Web-Standard Handler (`createWebMediaHandler`)**: Drop-in Web `Request`/`Response` handler for **Next.js App Router**, **Hono**, and **Bun** (`403`, `404`, `304`, `206 Range`, `?thumb=1`, `?download=1`).
-- **Streaming HTTP ZIP Download (`serveZip`)**: Stream multi-file PKZIP archives directly over HTTP (`application/zip`) from memory with zero temp files.
-- **Built-in CLI (`open-gdrive`)**: Run `npx open-gdrive quota`, `search`, `upload`, and `sync --prune` directly from the terminal.
-- **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**: Subscribe to real-time Google Drive change notifications.
+- **Direct Client-to-Drive Upload (`createResumableUploadSession`)**: Generate a one-time Google Drive resumable upload URL so browsers/mobile apps upload multi-GB files straight to Drive with **0 server bandwidth**.
+- **On-the-Fly Image Watermarking (`watermarkText`)**: Composite SVG text watermarks in `serveOptimizedImage()` (with `sharp`) plus deterministic `ETag` caching.
+- **Role-Based Sharing (`shareWithEmail` / `listPermissions` / `revokePermission`)**: Share files with specific users as `reader`, `commenter`, or `writer` and manage permissions.
+- **Health Diagnostics (`checkHealth` & `npx open-gdrive doctor`)**: Verify credentials, auth mode, Drive connectivity, `ffmpeg`, `sharp`, and signing secret.
+- **Universal MP4 Option (`ensureWebCompatibleVideo(filePath, 'mp4')`)**: Transcode videos to `H.264 + AAC +faststart` MP4 for iOS Safari alongside the default WebM (`VP8 + Opus`).
+
+<details>
+<summary>Previous Updates (v1.3.0)</summary>
+
+- **Google Shared Drives (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support.
+- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304`), memory/disk cache, and `X-Cache: HIT|MISS`.
+- **Web-Standard Handler (`createWebMediaHandler`)**: Drop-in Web `Request`/`Response` handler for **Next.js App Router**, **Hono**, and **Bun**.
+- **Streaming HTTP ZIP Download (`serveZip`)**: In-memory PKZIP streaming over HTTP.
+- **Built-in CLI (`open-gdrive`)** & **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**.
+
+</details>
 
 ---
 
@@ -201,9 +212,37 @@ app.get('/cdn/:id.:ext', async (req, res) => {
 });
 ```
 
+### 5. Next.js App Router / Hono / Bun (`createWebMediaHandler`)
+
+```ts
+// app/api/media/[id]/route.ts
+import { GoogleDriveService, createWebMediaHandler } from 'open-google-drive-uploader';
+
+const drive = new GoogleDriveService('credentials.json', 'token.json', process.env.GDRIVE_SIGNING_SECRET);
+
+export const GET = createWebMediaHandler(drive, async (req, ctx) => {
+  const params = await ctx?.params;
+  return lookupDriveId(params?.id ?? '');
+}, {
+  requireSignedUrl: true,
+  allowedDomains: ['example.com', 'localhost'],
+});
+```
+
 ---
 
 ## Defense-in-Depth (3 Security Layers) & Hotlink Protection
+
+```mermaid
+flowchart TD
+    Req["Incoming Request: /image/123.jpg?token=..."] --> L1{"Layer 1: Allowed Origin / Referer<br/>& Sec-Fetch-Site?"}
+    L1 -- "cross-site or unknown domain" --> Deny403["403 Forbidden (Hotlink Blocked)"]
+    L1 -- "same-origin / allowed domain" --> L2{"Layer 2: AES-256-GCM Decrypt<br/>& Minute Expiry Valid?"}
+    L2 -- "Expired or tampered" --> Deny403
+    L2 -- "Valid" --> L3{"Layer 3 (Optional):<br/>IP / Session Bind Match?"}
+    L3 -- "Mismatch" --> Deny403
+    L3 -- "Match" --> Stream["Stream from Google Drive (Cache-Control: private)"]
+```
 
 1. **Layer 1 — Origin / Referer & `Sec-Fetch-Site` Guard**:
    Blocks `Sec-Fetch-Site: cross-site` and any `Origin` / `Referer` not matching your `allowedDomains` allowlist (including subdomains). Optional `strictReferer: true` also blocks empty `Referer` requests.
@@ -211,6 +250,11 @@ app.get('/cdn/:id.:ext', async (req, res) => {
    `createSignedUrl(baseUrl, publicId, expiresInMinutes, bindKey)` encrypts `{ id, exp, b? }` with a random 12-byte IV and 16-byte GCM auth tag into a single opaque `?token=...` parameter.
 3. **Layer 3 — Optional Client Binding (`bindKey`) & Private Cache Headers**:
    Bind tokens to a client IP or session ID (`bindKey`) to prevent link sharing across devices. Signed responses automatically send `Cache-Control: private, max-age=60`.
+
+```ts
+const signedUrl = drive.createSignedUrl('https://example.com/media/123.mp4', '123', 10);
+const isAllowed = drive.verifyRequestAccess('123', req, { allowedDomains: ['example.com'] });
+```
 
 ---
 
@@ -223,6 +267,7 @@ app.get('/cdn/:id.:ext', async (req, res) => {
 | `uploadFile(filePath, folderName, makePublic?, fileName?, options?)` | Upload file with optional `onProgress` & `deduplicate` |
 | `uploadFiles(filePaths, folderName, makePublic?)` | Batch upload to a folder |
 | `uploadFromUrl(url, folderName, makePublic?, fileName?)` | Download remote URL and upload to Drive |
+| `createResumableUploadSession(fileName, folderName, mimeType?, origin?)` | Create a direct browser-to-Drive resumable upload URL |
 | `syncDirectory(localDir, remoteFolder, options?)` | Recursively sync local directory to Drive with optional `pruneVerified` |
 | `findByMd5(filePath, folderName?)` | Find existing file matching local MD5 |
 | `listFiles(folderName, pageSize?)` | List files in a folder with metadata |
@@ -234,6 +279,9 @@ app.get('/cdn/:id.:ext', async (req, res) => {
 | `trashFile(fileId)` / `restoreFile(fileId)` | Soft-delete to Trash or restore from Trash |
 | `deleteFile(fileId)` | Permanently delete a file |
 | `setPublicPermissions(fileId)` | Grant `anyone` read access |
+| `shareWithEmail(fileId, email, role?, sendNotificationEmail?)` | Share file with a specific user (`reader` / `commenter` / `writer`) |
+| `listPermissions(fileId)` / `revokePermission(fileId, permissionId)` | List or revoke file permissions |
+| `checkHealth()` | Run diagnostics for auth, Drive connection, `ffmpeg`, and `sharp` |
 | `setSharedDrive(driveId?, supportsAllDrives?)` | Enable Shared Drives (Team Drives) & optionally scope to a `driveId` |
 | `setMetadataCacheTtl(seconds)` / `clearMetadataCache(fileId?)` | Configure or clear in-memory metadata cache |
 | `setImageCacheDir(dir)` | Configure disk cache directory for `serveOptimizedImage()` |
@@ -248,11 +296,26 @@ app.get('/cdn/:id.:ext', async (req, res) => {
 | `serveFile(fileId, req, res, options?)` | Stream to HTTP client with `206 Range` & `ETag` |
 | `serveHybrid(driveFileId, localPath, req, res, options?)` | Serve from local disk if present, else fall back to Drive |
 | `serveThumbnail(fileId, res, width?)` | Proxy Drive thumbnail to HTTP client |
-| `serveOptimizedImage(fileId, res, options?)` | Resize/transcode image via `sharp` (`webp`/`jpeg`/`png`) |
+| `serveOptimizedImage(fileId, res, options?)` | Resize/transcode image via `sharp` (`webp`/`jpeg`/`png`) with optional `watermarkText` & `ETag` cache |
 | `createSignedUrl(baseUrl, publicId, expiresInMinutes?, bindKey?)` | Build an `AES-256-GCM` encrypted `?token=...` URL |
 | `verifyRequestAccess(publicId, req, options?)` | Enforce 3-layer hotlink + token verification |
-| `ensureWebCompatibleVideo(filePath)` | Convert HEVC/MOV/MKV to WebM (`VP8+Opus`) if `ffmpeg` is installed |
+| `ensureWebCompatibleVideo(filePath, targetFormat?)` | Convert non-web videos to WebM (`VP8+Opus`) or MP4 (`H.264+AAC +faststart`) |
 | `createExpressMediaHandler(drive, lookupFileId, options?)` | 1-line Express middleware factory |
+
+---
+
+## CLI Usage (`open-gdrive`)
+
+```bash
+export GDRIVE_CREDENTIALS_PATH=/path/to/credentials.json
+export GDRIVE_TOKEN_PATH=/path/to/token.json
+
+npx open-gdrive doctor
+npx open-gdrive quota
+npx open-gdrive upload ./video.mp4 App/Videos
+npx open-gdrive sync ./uploads App/Backups --prune
+npx open-gdrive search "name contains 'report' and trashed = false"
+```
 
 ---
 

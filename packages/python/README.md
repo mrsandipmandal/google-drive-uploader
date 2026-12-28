@@ -3,9 +3,10 @@
 [![PyPI version](https://img.shields.io/pypi/v/open-google-drive-uploader.svg?style=flat-square)](https://pypi.org/project/open-google-drive-uploader/)
 [![Downloads](https://static.pepy.tech/badge/open-google-drive-uploader)](https://pepy.tech/projects/open-google-drive-uploader)
 [![Python versions](https://img.shields.io/pypi/pyversions/open-google-drive-uploader.svg?style=flat-square)](https://pypi.org/project/open-google-drive-uploader/)
+[![CI](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mrsandipmandal/google-drive-uploader/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](https://github.com/mrsandipmandal/google-drive-uploader/blob/master/LICENSE)
 
-A production-ready, self-healing Google Drive Uploader, Cloud Sync & Media Proxy for **Python (3.9+)**.
+A production-ready, self-healing Google Drive Uploader, Cloud Sync & Media Proxy for **Python (3.9+)** — part of the multi-language [Google Drive Uploader](https://github.com/mrsandipmandal/google-drive-uploader) suite (**PHP**, **Python**, **Node.js** with shared `token.json` compatibility).
 
 Upload images, videos, audio, PDFs, and documents **privately** to Google Drive, sync entire local server directories with zero downtime, and serve, optimize, or download files through your own clean domain URLs (e.g. `https://example.com/media/543255100246635.jpg?token=...`) **without exposing `drive.google.com` links** and with **0 bytes** of media stored on your server.
 
@@ -22,13 +23,23 @@ pip install Pillow fastapi
 
 ---
 
-## Latest Updates (v1.3.0)
+## Latest Updates (v1.4.0)
 
-- **Google Shared Drives (Team Drives) Support (`set_shared_drive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
-- **Optimized Image Caching (`set_image_cache_dir`)**: Deterministic `ETag` (`304 Not Modified`), memory/disk cache, and `X-Cache: HIT|MISS` headers in `prepare_optimized_image()`.
-- **Streaming HTTP ZIP Download (`prepare_zip_download`)**: Returns `(200, headers, chunk_iterator)` for `application/zip` streaming with automatic temp-file cleanup.
-- **Built-in CLI (`open-gdrive`)**: Run `open-gdrive quota`, `search`, `upload`, and `sync --prune` directly from the terminal.
-- **Drive Push Webhooks (`watch_file` / `watch_changes` / `stop_channel`)**: Subscribe to real-time Google Drive change notifications.
+- **Direct Client-to-Drive Upload (`create_resumable_upload_session`)**: Generate a one-time Google Drive resumable upload URL so browsers/mobile apps upload multi-GB files straight to Drive with **0 server bandwidth**.
+- **On-the-Fly Image Watermarking (`watermark_text`)**: Draw bottom-right text watermarks in `prepare_optimized_image()` (via Pillow) with deterministic `ETag` caching.
+- **Role-Based Sharing (`share_with_email` / `list_permissions` / `revoke_permission`)**: Share files with specific users as `reader`, `commenter`, or `writer` and manage permissions.
+- **Health Diagnostics (`check_health` & `open-gdrive doctor`)**: Verify credentials, auth mode, Drive connectivity, `ffmpeg`, Pillow, and signing secret.
+- **Universal MP4 Option (`ensure_web_compatible_video(file_path, target_format="mp4")`)**: Transcode videos to `H.264 + AAC +faststart` MP4 for iOS Safari alongside the default WebM (`VP8 + Opus`).
+
+<details>
+<summary>Previous Updates (v1.3.0)</summary>
+
+- **Google Shared Drives (`set_shared_drive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support.
+- **Optimized Image Caching (`set_image_cache_dir`)**: Deterministic `ETag` (`304`), memory/disk cache, and `X-Cache: HIT|MISS`.
+- **Streaming HTTP ZIP Download (`prepare_zip_download`)**: `(200, headers, chunk_iterator)` for `application/zip` streaming.
+- **Built-in CLI (`open-gdrive`)** & **Drive Push Webhooks (`watch_file` / `watch_changes` / `stop_channel`)**.
+
+</details>
 
 ---
 
@@ -208,12 +219,28 @@ def serve_cdn(public_id: str, request: Request, token: str = "", w: int = 0, thu
 
 ## Defense-in-Depth (3 Security Layers) & Hotlink Protection
 
+```mermaid
+flowchart TD
+    Req["Incoming Request: /image/123.jpg?token=..."] --> L1{"Layer 1: Allowed Origin / Referer<br/>& Sec-Fetch-Site?"}
+    L1 -- "cross-site or unknown domain" --> Deny403["403 Forbidden (Hotlink Blocked)"]
+    L1 -- "same-origin / allowed domain" --> L2{"Layer 2: AES-256-GCM Decrypt<br/>& Minute Expiry Valid?"}
+    L2 -- "Expired or tampered" --> Deny403
+    L2 -- "Valid" --> L3{"Layer 3 (Optional):<br/>IP / Session Bind Match?"}
+    L3 -- "Mismatch" --> Deny403
+    L3 -- "Match" --> Stream["Stream from Google Drive (Cache-Control: private)"]
+```
+
 1. **Layer 1 — Origin / Referer & `Sec-Fetch-Site` Guard**:
    Blocks `Sec-Fetch-Site: cross-site` and any `Origin` / `Referer` not matching your `allowed_domains` allowlist (including subdomains). Optional `strict_referer=True` also blocks empty `Referer` requests.
 2. **Layer 2 — Encrypted Single-Token (`AES-256-GCM`) with Dynamic Minute Expiry**:
    `create_signed_url(base_url, public_id, expires_in_minutes, bind_key)` encrypts `{"id", "exp", "b"?}` with a random 12-byte IV and 16-byte GCM auth tag into a single opaque `?token=...` parameter.
 3. **Layer 3 — Optional Client Binding (`bind_key`) & Private Cache Headers**:
    Bind tokens to a client IP or session ID (`bind_key`) to prevent link sharing across devices.
+
+```python
+signed_url = drive.create_signed_url("https://example.com/media/123.mp4", "123", expires_in_minutes=10)
+allowed = drive.verify_request_access("123", allowed_domains=["example.com"], request_headers=dict(request.headers), token=token)
+```
 
 ---
 
@@ -226,6 +253,7 @@ def serve_cdn(public_id: str, request: Request, token: str = "", w: int = 0, thu
 | `upload_file(file_path, folder_name, make_public=True, file_name=None, on_progress=None, deduplicate=False)` | Upload file with optional progress callback & MD5 dedup |
 | `upload_files(file_paths, folder_name, make_public=True)` | Batch upload to a folder |
 | `upload_from_url(url, folder_name, make_public=True, file_name=None)` | Download remote URL and upload to Drive |
+| `create_resumable_upload_session(file_name, folder_name, mime_type=..., origin=None)` | Create a direct browser-to-Drive resumable upload URL |
 | `sync_directory(local_dir, remote_folder, prune_verified=False, on_file_synced=None)` | Recursively sync local directory to Drive with optional MD5-verified pruning |
 | `find_by_md5(file_path, folder_name=None)` | Find existing file matching local MD5 |
 | `list_files(folder_name, page_size=50)` | List files in a folder with metadata |
@@ -237,6 +265,9 @@ def serve_cdn(public_id: str, request: Request, token: str = "", w: int = 0, thu
 | `trash_file(file_id)` / `restore_file(file_id)` | Soft-delete to Trash or restore from Trash |
 | `delete_file(file_id)` | Permanently delete a file |
 | `set_public_permissions(file_id)` | Grant `anyone` read access |
+| `share_with_email(file_id, email, role="reader", send_notification_email=False)` | Share file with a specific user (`reader` / `commenter` / `writer`) |
+| `list_permissions(file_id)` / `revoke_permission(file_id, permission_id)` | List or revoke file permissions |
+| `check_health()` | Run diagnostics for auth, Drive connection, `ffmpeg`, and Pillow |
 | `set_shared_drive(drive_id=None, supports_all_drives=True)` | Enable Shared Drives (Team Drives) & optionally scope to a `drive_id` |
 | `set_metadata_cache_ttl(seconds)` / `clear_metadata_cache(file_id=None)` | Configure or clear in-memory metadata cache |
 | `set_image_cache_dir(cache_dir)` | Configure disk cache directory for `prepare_optimized_image()` |
@@ -250,11 +281,26 @@ def serve_cdn(public_id: str, request: Request, token: str = "", w: int = 0, thu
 | `prepare_serve(file_id, download=False, block_direct_visit=False, request_headers=None)` | Return `(status, headers, iterator)` with `206 Range` & `ETag` |
 | `prepare_hybrid_serve(drive_file_id, local_path=None, download=False, ...)` | Serve from local disk if present, else fall back to Drive |
 | `prepare_thumbnail(file_id, width=400)` | Proxy Drive thumbnail as `(status, headers, bytes)` |
-| `prepare_optimized_image(file_id, width=0, quality=85, fmt="webp")` | Resize/transcode image via Pillow (`webp`/`jpeg`/`png`) |
+| `prepare_optimized_image(file_id, width=0, quality=85, fmt="webp", watermark_text=None, request_headers=None)` | Resize/transcode image via Pillow with optional watermark & `ETag` cache |
 | `create_signed_url(base_url, public_id, expires_in_minutes=10, bind_key="")` | Build an `AES-256-GCM` encrypted `?token=...` URL |
 | `verify_request_access(public_id, ...)` | Enforce 3-layer hotlink + token verification |
-| `ensure_web_compatible_video(file_path)` | Convert HEVC/MOV/MKV to WebM (`VP8+Opus`) if `ffmpeg` is installed |
+| `ensure_web_compatible_video(file_path, target_format="webm")` | Convert non-web videos to WebM (`VP8+Opus`) or MP4 (`H.264+AAC +faststart`) |
 | `create_fastapi_router(drive, lookup_file_id, ...)` | 1-line FastAPI `APIRouter` factory |
+
+---
+
+## CLI Usage (`open-gdrive`)
+
+```bash
+export GDRIVE_CREDENTIALS_PATH=/path/to/credentials.json
+export GDRIVE_TOKEN_PATH=/path/to/token.json
+
+open-gdrive doctor
+open-gdrive quota
+open-gdrive upload ./video.mp4 App/Videos
+open-gdrive sync ./uploads App/Backups --prune
+open-gdrive search "name contains 'report' and trashed = false"
+```
 
 ---
 

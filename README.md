@@ -21,14 +21,24 @@ Upload images, videos, audio, PDFs, and documents **privately** to Google Drive,
 
 ---
 
-## Latest Updates (v1.3.0)
+## Latest Updates (v1.4.0)
 
-- **Google Shared Drives (Team Drives) Support (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support across folder creation, upload, search, listing, and mutations.
-- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304 Not Modified`), disk cache, and `X-Cache: HIT|MISS` headers on `serveOptimizedImage()` / `prepare_optimized_image()`.
-- **Streaming HTTP ZIP Download (`serveZip` / `prepare_zip_download`)**: Stream multi-file `.zip` archives directly over HTTP (`application/zip`) without leaving temporary files behind.
-- **Web-Standard Handler (`createWebMediaHandler` in Node.js)**: Drop-in Web `Request`/`Response` handler for **Next.js App Router**, **Hono**, and **Bun**.
-- **Built-in CLI (`open-gdrive`)**: Run `quota`, `search`, `upload`, and `sync --prune` directly from the terminal in PHP (`vendor/bin/open-gdrive`), Python (`open-gdrive`), and Node.js (`npx open-gdrive`).
-- **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**: Subscribe to real-time Google Drive change notifications.
+- **Direct Client-to-Drive Upload (`createResumableUploadSession`)**: Generate a one-time Google Drive resumable upload session URI from your backend so browsers/mobile apps upload multi-GB files straight to Drive with **0 server bandwidth**.
+- **On-the-Fly Image Watermarking (`watermarkText`)**: Add dynamic bottom-right text watermarks on `serveOptimizedImage()` / `prepare_optimized_image()` (GD, Imagick, Pillow, Sharp) with deterministic `ETag` caching.
+- **Role-Based Sharing (`shareWithEmail` / `listPermissions` / `revokePermission`)**: Share files with specific users as `reader`, `commenter`, or `writer` and manage permissions.
+- **Health Diagnostics (`checkHealth` & `open-gdrive doctor`)**: One-call check for credentials, OAuth2/Service Account status, Drive connectivity, `ffmpeg`, image drivers, and signing secret.
+- **Universal MP4 Option (`ensureWebCompatibleVideo($path, 'mp4')`)**: Transcode videos to `H.264 + AAC +faststart` MP4 for iOS Safari alongside the default WebM (`VP8 + Opus`).
+
+<details>
+<summary>Previous Updates (v1.3.0)</summary>
+
+- **Google Shared Drives (`setSharedDrive`)**: Full `supportsAllDrives` & `includeItemsFromAllDrives` support.
+- **Optimized Image Caching (`setImageCacheDir`)**: Deterministic `ETag` (`304`), disk cache, and `X-Cache: HIT|MISS`.
+- **Streaming HTTP ZIP Download (`serveZip` / `prepare_zip_download`)**: Stream multi-file `.zip` archives directly over HTTP.
+- **Web-Standard Handler (`createWebMediaHandler`)**: Drop-in Next.js App Router / Hono / Bun handler.
+- **Built-in CLI (`open-gdrive`)** & **Drive Push Webhooks (`watchFile` / `watchChanges` / `stopChannel`)**.
+
+</details>
 
 ---
 
@@ -210,6 +220,7 @@ $quota = $drive->getStorageQuota(); // ['limit' => ..., 'usage' => ..., 'usageIn
 | `uploadFile($filePath, $folderName, $makePublic = true, $fileName = null, ?callable $onProgress = null, bool $deduplicate = false)` | Upload file (auto-resumable > 5 MB, optional progress & MD5 dedup) |
 | `uploadFiles(array $filePaths, string $folderName, bool $makePublic = true): array` | Batch upload to a folder |
 | `uploadFromUrl(string $url, string $folderName, bool $makePublic = true, ?string $fileName = null)` | Download remote URL and upload to Drive |
+| `createResumableUploadSession(string $fileName, string $folderName, string $mimeType = 'application/octet-stream', ?string $origin = null): string` | Create a direct browser-to-Drive resumable upload URL |
 | `syncDirectory(string $localDir, string $remoteFolder, bool $pruneVerified = false, ?callable $onFileSynced = null): array` | Recursively sync local directory to Drive with optional MD5-verified pruning |
 | `findByMd5(string $filePath, ?string $folderName = null)` | Find existing non-trashed file matching local MD5 |
 | `listFiles(string $folderName, int $pageSize = 50): array` | List files in a folder with metadata |
@@ -221,6 +232,9 @@ $quota = $drive->getStorageQuota(); // ['limit' => ..., 'usage' => ..., 'usageIn
 | `trashFile(string $fileId)` / `restoreFile(string $fileId)` | Soft-delete to Trash or restore from Trash |
 | `deleteFile(string $fileId): void` | Permanently delete a file |
 | `setPublicPermissions(string $fileId): void` | Grant `anyone` read access |
+| `shareWithEmail($fileId, $email, $role = 'reader', $sendNotificationEmail = false)` | Share file with a specific user (`reader` / `commenter` / `writer`) |
+| `listPermissions(string $fileId): array` / `revokePermission(string $fileId, string $permissionId): void` | List or revoke file permissions |
+| `checkHealth(): array` | Run diagnostics for auth, Drive connection, `ffmpeg`, and image drivers |
 | `setSharedDrive(?string $driveId = null, bool $supportsAllDrives = true)` | Enable Shared Drives (Team Drives) & optionally scope to a `driveId` |
 | `setMetadataCacheTtl(int $seconds): void` / `clearMetadataCache(?string $fileId = null): void` | Configure or clear in-memory metadata cache |
 | `setImageCacheDir(?string $dir)` | Configure disk cache directory for `serveOptimizedImage()` |
@@ -234,10 +248,10 @@ $quota = $drive->getStorageQuota(); // ['limit' => ..., 'usage' => ..., 'usageIn
 | `serveFile(string $fileId, bool $download = false, bool $blockDirectVisit = false): void` | Stream to HTTP client with `206 Range` & `ETag` |
 | `serveHybrid(string $driveFileId, ?string $localPath = null, bool $download = false): void` | Serve from local disk if present, else stream from Drive |
 | `serveThumbnail(string $fileId, int $width = 400): void` | Proxy Drive thumbnail to HTTP client |
-| `serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp'): void` | Resize/transcode image on-the-fly (`webp`/`jpeg`/`png`) |
+| `serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp', ?string $watermarkText = null): void` | Resize/transcode image on-the-fly with optional watermark & `ETag` cache |
 | `createSignedUrl($baseUrl, $publicId, $expiresInMinutes = 10, $bindKey = '')` | Build an `AES-256-GCM` encrypted `?token=...` URL |
 | `verifyRequestAccess($publicId, $allowedDomains = [], $bindKey = '', $strictReferer = false)` | Enforce 3-layer hotlink + token verification |
-| `ensureWebCompatibleVideo(string $filePath): string` | Convert HEVC/MOV/MKV to WebM (`VP8+Opus`) if `ffmpeg` is installed |
+| `ensureWebCompatibleVideo(string $filePath, string $targetFormat = 'webm'): string` | Convert non-web videos to WebM (`VP8+Opus`) or MP4 (`H.264+AAC +faststart`) |
 
 ---
 
@@ -296,6 +310,23 @@ public function serve(Request $request, string $publicId, GoogleDriveService $dr
     $drive->serveHybrid($record->drive_file_id, $record->local_path, $request->boolean('download'));
     return response('', 200);
 }
+```
+
+---
+
+## CLI Usage (`open-gdrive`)
+
+Run diagnostics, check quota, upload files, or sync folders from the terminal or cron jobs:
+
+```bash
+export GDRIVE_CREDENTIALS_PATH=/path/to/credentials.json
+export GDRIVE_TOKEN_PATH=/path/to/token.json
+
+./vendor/bin/open-gdrive doctor
+./vendor/bin/open-gdrive quota
+./vendor/bin/open-gdrive upload ./video.mp4 App/Videos
+./vendor/bin/open-gdrive sync ./storage/uploads App/Backups --prune
+./vendor/bin/open-gdrive search "name contains 'report' and trashed = false"
 ```
 
 ---

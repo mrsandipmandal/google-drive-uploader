@@ -65,7 +65,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - run: |
+      - env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
           cd packages/node
           npm install
           npm run typecheck
