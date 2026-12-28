@@ -64,13 +64,26 @@ class DemoHandler(BaseHTTPRequestHandler):
                 exp_min = 10
 
             quota_html = ""
+            health_html = ""
             search_html = ""
+            show_doctor = qs.get("doctor", ["0"])[0] == "1"
             try:
                 quota = drive.get_storage_quota()
                 used_gb = round(quota["usage"] / (1024 ** 3), 2)
                 limit_gb = f"{round(quota['limit'] / (1024 ** 3), 2)} GB" if quota["limit"] > 0 else "Unlimited"
                 free_gb = round(quota["freeBytes"] / (1024 ** 3), 2)
                 quota_html = f'<span style="font-size:13px;color:#4b5563">Drive Storage: <strong>{used_gb} GB</strong> / {limit_gb} (Free: <strong>{free_gb} GB</strong>)</span>'
+                if show_doctor:
+                    h = drive.check_health()
+                    health_html = (
+                        '<div style="margin-top:10px;padding:10px 12px;border-radius:6px;background:#eff6ff;color:#1e40af;font-size:12px">'
+                        f'<strong>Doctor Health Check:</strong> Auth: <code>{html.escape(str(h["auth_mode"]))}</code> | '
+                        f'Drive Connected: <strong>{"Yes" if h["drive_connected"] else "No"}</strong> | '
+                        f'FFmpeg: <strong>{"Yes" if h["ffmpeg_available"] else "No"}</strong> | '
+                        f'Pillow: <strong>{"Yes" if h["pillow_available"] else "No"}</strong> | '
+                        f'Signing Secret: <strong>{"Yes" if h["signing_secret_configured"] else "No"}</strong>'
+                        '</div>'
+                    )
                 if search_q:
                     res = drive.search_files(search_q, page_size=15)
                     files = res.get("files", [])
@@ -144,7 +157,11 @@ class DemoHandler(BaseHTTPRequestHandler):
                         f'<iframe id="pdf-{pid}" src="{img_url}" style="display:none;width:100%;height:420px;border:1px solid #e5e7eb;border-radius:8px;margin-top:8px"></iframe></div>'
                     )
                 elif mime.startswith("image/"):
-                    media_html = f'<img class="preview" src="{img_url}" alt="Masked Image">'
+                    opt_url = html.escape(drive.create_signed_url(f"{raw_url}?opt=1&w=600&fmt=webp&wm=Protected", pid, exp_min))
+                    media_html = (
+                        f'<img class="preview" src="{img_url}" alt="Masked Image">'
+                        f'<div style="margin-top:4px;font-size:12px"><a href="{opt_url}" target="_blank">Optimized WebP + Watermark (?opt=1)</a></div>'
+                    )
                 else:
                     media_html = f'<p style="font-size:13px;color:#4b5563;margin-top:8px"><a href="{dl_url}">Download File</a></p>'
 
@@ -169,6 +186,13 @@ class DemoHandler(BaseHTTPRequestHandler):
                     f'<input type="text" name="target_folder" placeholder="Move to folder" style="width:130px" required>'
                     f'<button class="btn btn-secondary" type="submit">Move</button></form>'
                     f'{trash_btn}'
+                    f'<form method="post" action="/action" class="row" style="margin:0">'
+                    f'<input type="hidden" name="action" value="share_email">'
+                    f'<input type="hidden" name="file_id" value="{html.escape(fid)}">'
+                    f'<input type="text" name="share_email" placeholder="Share email" style="width:140px" required>'
+                    f'<select name="share_role" style="padding:5px;border:1px solid #d1d5db;border-radius:6px;font-size:12px">'
+                    f'<option value="reader">reader</option><option value="commenter">commenter</option><option value="writer">writer</option></select>'
+                    f'<button class="btn btn-secondary" type="submit">Share</button></form>'
                     f'<form method="post" action="/action" style="margin:0" onsubmit="return confirm(\'Delete permanently from Google Drive?\')">'
                     f'<input type="hidden" name="action" value="delete">'
                     f'<input type="hidden" name="file_id" value="{html.escape(fid)}">'
@@ -199,11 +223,15 @@ code{{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}}
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
     {quota_html}
-    <form method="post" action="/action" style="margin:0">
-      <input type="hidden" name="action" value="clear_cache">
-      <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
-    </form>
+    <div class="row" style="margin:0">
+      <a class="btn btn-secondary" href="/?doctor=1&exp={exp_min}">Doctor Check</a>
+      <form method="post" action="/action" style="margin:0">
+        <input type="hidden" name="action" value="clear_cache">
+        <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
+      </form>
+    </div>
   </div>
+  {health_html}
 </div>
 <div class="card">
   <h3>Upload Image / Video / PDF</h3>
@@ -212,7 +240,12 @@ code{{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}}
     <input id="folderInput" type="text" value="MaskedImages" placeholder="Folder (e.g. App/Images)">
     <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public</label>
     <label style="font-size:13px"><input id="dedupInput" type="checkbox" checked> MD5 Dedup</label>
+    <select id="videoFormatInput" style="padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:13px">
+      <option value="webm">Video: WebM (VP8)</option>
+      <option value="mp4">Video: MP4 (H.264)</option>
+    </select>
     <button class="btn" onclick="upload()">Upload &amp; Mask (Python)</button>
+    <button class="btn btn-secondary" type="button" onclick="directUpload()">Direct Drive Upload (0 Server BW)</button>
   </div>
   <p id="status" style="margin-top:10px;font-size:13px;color:#4b5563"></p>
 </div>
@@ -229,11 +262,14 @@ code{{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}}
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
     <h3 style="margin:0">Uploaded Files — Hotlink Protected (Expires in {exp_min} min)</h3>
-    <form method="get" class="row" style="margin:0">
-      <label style="font-size:13px">Expiry (min):</label>
-      <input type="number" name="exp" min="1" max="1440" value="{exp_min}" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px">
-      <button class="btn btn-secondary" type="submit">Apply</button>
-    </form>
+    <div class="row" style="margin:0">
+      {f'<a class="btn" href="/zip">Download All as ZIP</a>' if items else ''}
+      <form method="get" class="row" style="margin:0">
+        <label style="font-size:13px">Expiry (min):</label>
+        <input type="number" name="exp" min="1" max="1440" value="{exp_min}" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px">
+        <button class="btn btn-secondary" type="submit">Apply</button>
+      </form>
+    </div>
   </div>
   {''.join(cards) or '<p style="font-size:13px;color:#6b7280">No files uploaded yet.</p>'}
 </div>
@@ -244,11 +280,26 @@ async function upload() {{
   const folder = document.getElementById('folderInput').value || 'MaskedImages';
   const pub = document.getElementById('publicInput').checked ? '1' : '0';
   const dedup = document.getElementById('dedupInput').checked ? '1' : '0';
+  const vfmt = document.getElementById('videoFormatInput').value;
   document.getElementById('status').textContent = 'Uploading...';
-  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup, {{ method: 'POST', body: f }});
+  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup + '&vfmt=' + encodeURIComponent(vfmt), {{ method: 'POST', body: f }});
   const data = await res.json();
   if (data.error) {{ document.getElementById('status').textContent = 'Error: ' + data.error; return; }}
   location.href = '/?msg=' + encodeURIComponent('Uploaded via Python!');
+}}
+async function directUpload() {{
+  const f = document.getElementById('fileInput').files[0];
+  if (!f) return alert('Select a file first');
+  const folder = document.getElementById('folderInput').value || 'MaskedImages';
+  document.getElementById('status').textContent = 'Requesting direct Google Drive session...';
+  const res = await fetch('/direct-session?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&mime=' + encodeURIComponent(f.type || 'application/octet-stream'), {{ method: 'POST' }});
+  const data = await res.json();
+  if (data.error || !data.session_url) {{ document.getElementById('status').textContent = 'Error: ' + (data.error || 'No session URL'); return; }}
+  document.getElementById('status').textContent = 'Uploading directly to Google Drive...';
+  const putRes = await fetch(data.session_url, {{ method: 'PUT', headers: {{ 'Content-Type': f.type || 'application/octet-stream' }}, body: f }});
+  if (!putRes.ok) {{ document.getElementById('status').textContent = 'Error: HTTP ' + putRes.status; return; }}
+  const driveFile = await putRes.json();
+  document.getElementById('status').textContent = 'Direct upload complete! Drive ID: ' + (driveFile.id || 'ok');
 }}
 </script>
 </body></html>"""
@@ -300,6 +351,7 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
             file_id = entry.get("file_id") if isinstance(entry, dict) else entry
             download = qs.get("download", ["0"])[0] == "1"
             is_thumb = qs.get("thumb", ["0"])[0] == "1"
+            is_opt = qs.get("opt", ["0"])[0] == "1"
 
             try:
                 if is_thumb:
@@ -309,6 +361,22 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                         self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body_bytes)
+                    return
+
+                if is_opt:
+                    w = int(qs.get("w", ["600"])[0])
+                    q = int(qs.get("q", ["85"])[0])
+                    fmt = qs.get("fmt", ["webp"])[0]
+                    wm = qs.get("wm", [None])[0]
+                    status, headers, body_bytes = drive.prepare_optimized_image(
+                        file_id, width=w, quality=q, fmt=fmt, watermark_text=wm, request_headers=dict(self.headers)
+                    )
+                    self.send_response(status)
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    if body_bytes:
+                        self.wfile.write(body_bytes)
                     return
 
                 status, headers, stream = drive.prepare_serve(
@@ -329,6 +397,25 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                     self.send_error(500, str(exc))
                 except BrokenPipeError:
                     pass
+            return
+
+        if parsed.path == "/zip":
+            items = load_map()
+            fids = [
+                (e.get("file_id") if isinstance(e, dict) else e)
+                for e in items.values()
+            ]
+            fids = [f for f in fids if f]
+            if not fids:
+                self.send_error(400, "No files to zip")
+                return
+            status, headers, stream = drive.prepare_zip_download(fids, "gdrive-bundle.zip")
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            for chunk in stream:
+                self.wfile.write(chunk)
             return
 
         self.send_error(404, "Not found")
@@ -377,6 +464,11 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                 elif action == "clear_cache":
                     drive.clear_metadata_cache()
                     self._redirect_home(msg="Metadata cache cleared.")
+                elif action == "share_email" and file_id and form.get("share_email", "").strip():
+                    email = form["share_email"].strip()
+                    role = form.get("share_role", "reader")
+                    drive.share_with_email(file_id, email, role=role)
+                    self._redirect_home(msg=f"Shared {file_id} with {email} as {role}.")
                 elif action == "delete" and file_id:
                     already_gone = False
                     try:
@@ -398,6 +490,24 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
                 self._redirect_home(err=str(exc))
             return
 
+        if parsed.path == "/direct-session":
+            try:
+                qs = parse_qs(parsed.query)
+                file_name = os.path.basename(qs.get("name", ["upload.bin"])[0])
+                folder = qs.get("folder", ["MaskedImages"])[0].strip() or "MaskedImages"
+                mime_type = qs.get("mime", ["application/octet-stream"])[0]
+                session_url = drive.create_resumable_upload_session(file_name, folder, mime_type=mime_type, origin="http://127.0.0.1:5050")
+                resp = json.dumps({"session_url": session_url}).encode("utf-8")
+                self.send_response(200)
+            except Exception as exc:
+                resp = json.dumps({"error": str(exc)}).encode("utf-8")
+                self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            return
+
         if parsed.path != "/upload":
             self.send_error(404, "Not found")
             return
@@ -408,6 +518,7 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
             folder = qs.get("folder", ["MaskedImages"])[0].strip() or "MaskedImages"
             make_public = qs.get("public", ["0"])[0] == "1"
             dedup = qs.get("dedup", ["0"])[0] == "1"
+            vfmt = "mp4" if qs.get("vfmt", ["webm"])[0] == "mp4" else "webm"
             ext = Path(orig_name).suffix or ".jpg"
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
@@ -422,10 +533,10 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
 
             converted_path = tmp_path
             try:
-                converted_path = GoogleDriveService.ensure_web_compatible_video(tmp_path)
+                converted_path = GoogleDriveService.ensure_web_compatible_video(tmp_path, target_format=vfmt)
                 if converted_path != tmp_path:
-                    ext = ".webm"
-                    orig_name = Path(orig_name).stem + ".webm"
+                    ext = f".{vfmt}"
+                    orig_name = Path(orig_name).stem + f".{vfmt}"
                 uploaded = drive.upload_file(
                     converted_path, folder, make_public=make_public, file_name=orig_name, deduplicate=dedup
                 )

@@ -1,5 +1,6 @@
 export {
   GoogleDriveService,
+  type HealthCheckResult,
   type PaginatedFilesResult,
   type ServeFileOptions,
   type StorageQuota,

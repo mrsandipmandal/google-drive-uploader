@@ -121,9 +121,33 @@ HTML;
             $fid = is_array($entry) ? ($entry['file_id'] ?? '') : $entry;
             if (!empty($_GET['thumb'])) {
                 $drive->serveThumbnail($fid, 400);
+            } elseif (!empty($_GET['opt'])) {
+                $w = max(0, min(2400, (int) ($_GET['w'] ?? 600)));
+                $q = max(10, min(100, (int) ($_GET['q'] ?? 85)));
+                $fmt = in_array($_GET['fmt'] ?? 'webp', ['webp', 'jpeg', 'png'], true) ? $_GET['fmt'] : 'webp';
+                $wm = isset($_GET['wm']) && $_GET['wm'] !== '' ? (string) $_GET['wm'] : null;
+                $drive->serveOptimizedImage($fid, $w, $q, $fmt, $wm);
             } else {
                 $drive->serveFile($fid, !empty($_GET['download']));
             }
+            exit;
+        }
+
+        // Download all mapped files as a single streaming ZIP
+        if (isset($_GET['zip']) && $_GET['zip'] === 'all') {
+            $map = loadMap($mapPath);
+            $fids = [];
+            foreach ($map as $entry) {
+                $fid = is_array($entry) ? ($entry['file_id'] ?? '') : $entry;
+                if ($fid !== '') {
+                    $fids[] = $fid;
+                }
+            }
+            if (empty($fids)) {
+                http_response_code(400);
+                exit('No files available to zip.');
+            }
+            $drive->serveZip($fids, 'gdrive-bundle.zip');
             exit;
         }
 
@@ -149,6 +173,23 @@ HTML;
                 unlink($tokenPath);
             }
             $success = 'Disconnected (token.json removed).';
+        }
+
+        // Direct Client-to-Drive Resumable Upload Session endpoint
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['direct_session'])) {
+            header('Content-Type: application/json');
+            try {
+                $fileName = basename($_POST['file_name'] ?? 'upload.bin');
+                $folder = trim($_POST['folder'] ?? 'MaskedImages') ?: 'MaskedImages';
+                $mimeType = trim($_POST['mime_type'] ?? 'application/octet-stream') ?: 'application/octet-stream';
+                $origin = "{$scheme}://{$host}";
+                $sessionUrl = $drive->createResumableUploadSession($fileName, $folder, $mimeType, $origin);
+                echo json_encode(['session_url' => $sessionUrl]);
+            } catch (\Throwable $e) {
+                http_response_code(500);
+                echo json_encode(['error' => $e->getMessage()]);
+            }
+            exit;
         }
 
         // Chunked upload endpoint (bypasses 2M PHP upload_max_filesize)
@@ -196,10 +237,11 @@ HTML;
                 $uploadPath = $tmpFile . '.' . $ext;
                 rename($tmpFile, $uploadPath);
                 $tmpFile = $uploadPath;
-                $convertedPath = GoogleDriveService::ensureWebCompatibleVideo($tmpFile);
+                $videoFormat = (($_POST['video_format'] ?? 'webm') === 'mp4') ? 'mp4' : 'webm';
+                $convertedPath = GoogleDriveService::ensureWebCompatibleVideo($tmpFile, $videoFormat);
                 if ($convertedPath !== $tmpFile) {
-                    $ext = 'webm';
-                    $origName = pathinfo($origName, PATHINFO_FILENAME) . '.webm';
+                    $ext = $videoFormat;
+                    $origName = pathinfo($origName, PATHINFO_FILENAME) . '.' . $videoFormat;
                 }
                 $file = $drive->uploadFile($convertedPath, $folder, $makePublic, $origName, null, $deduplicate);
 
@@ -313,6 +355,17 @@ HTML;
             $success = 'Metadata cache cleared.';
         }
 
+        // Role-based Email Share
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'share_email') {
+            $fileId = trim($_POST['file_id'] ?? '');
+            $shareEmail = trim($_POST['share_email'] ?? '');
+            $shareRole = $_POST['share_role'] ?? 'reader';
+            if ($fileId !== '' && $shareEmail !== '') {
+                $drive->shareWithEmail($fileId, $shareEmail, $shareRole);
+                $success = "Shared {$fileId} with {$shareEmail} as {$shareRole}.";
+            }
+        }
+
         // Delete file
         if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete') {
             $fileId = trim($_POST['file_id'] ?? '');
@@ -352,11 +405,15 @@ if ($drive && file_exists($tokenPath)) {
 $authUrl = ($drive && !$isConnected) ? $drive->getAuthUrl($redirectUri) : '';
 $savedImages = loadMap($mapPath);
 $quota = null;
+$healthReport = null;
 $searchQuery = trim($_GET['q'] ?? '');
 $searchResults = null;
 if ($drive && $isConnected) {
     try {
         $quota = $drive->getStorageQuota();
+        if (!empty($_GET['doctor'])) {
+            $healthReport = $drive->checkHealth();
+        }
         if ($searchQuery !== '') {
             $searchResults = $drive->searchFiles($searchQuery, 15);
         }
@@ -418,11 +475,22 @@ if ($drive && $isConnected) {
                     <input type="hidden" name="action" value="clear_cache">
                     <button class="btn btn-secondary" type="submit">Clear Cache</button>
                 </form>
+                <a class="btn btn-secondary" href="?doctor=1&exp=<?= (int) ($expiryMinutes ?? 10) ?>">Doctor Check</a>
                 <form method="post" style="margin:0;">
                     <input type="hidden" name="action" value="disconnect">
                     <button class="btn btn-secondary" type="submit">Disconnect</button>
                 </form>
             </div>
+            <?php if ($healthReport !== null): ?>
+                <div class="alert alert-info" style="margin-top:12px;margin-bottom:0;">
+                    <strong>Doctor Health Check:</strong>
+                    Auth: <code><?= htmlspecialchars($healthReport['auth_mode']) ?></code> |
+                    Drive Connected: <strong><?= $healthReport['drive_connected'] ? 'Yes' : 'No' ?></strong> |
+                    FFmpeg: <strong><?= $healthReport['ffmpeg_available'] ? 'Yes' : 'No' ?></strong> |
+                    Image Driver: <code><?= htmlspecialchars($healthReport['image_driver']) ?></code> |
+                    Signing Secret: <strong><?= $healthReport['signing_secret_configured'] ? 'Yes' : 'No' ?></strong>
+                </div>
+            <?php endif; ?>
         <?php else: ?>
             <p>Status: <strong>Not Connected</strong></p>
             <div class="alert alert-info">
@@ -448,7 +516,12 @@ if ($drive && $isConnected) {
                 <label style="font-size:13px;">
                     <input id="dedupInput" type="checkbox" value="1" checked> MD5 Dedup (Skip Duplicate)
                 </label>
+                <select id="videoFormatInput" style="padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;">
+                    <option value="webm">Video: WebM (VP8)</option>
+                    <option value="mp4">Video: MP4 (H.264)</option>
+                </select>
                 <button id="uploadBtn" class="btn" type="submit">Upload &amp; Mask</button>
+                <button id="directUploadBtn" class="btn btn-secondary" type="button">Direct Drive Upload (0 Server BW)</button>
             </div>
         </form>
         <p id="uploadStatus" style="margin-top:10px;font-size:13px;color:#4b5563;"></p>
@@ -487,6 +560,7 @@ if ($drive && $isConnected) {
                     fd.append('folder', folder);
                     fd.append('make_public', makePublic);
                     fd.append('deduplicate', dedup);
+                    fd.append('video_format', document.getElementById('videoFormatInput').value);
                     fd.append('chunk', blob, file.name);
 
                     const res = await fetch(window.location.href, { method: 'POST', body: fd });
@@ -502,6 +576,39 @@ if ($drive && $isConnected) {
             } catch (err) {
                 status.textContent = 'Error: ' + err.message;
                 btn.disabled = false;
+            }
+        });
+
+        document.getElementById('directUploadBtn').addEventListener('click', async function () {
+            const file = document.getElementById('imageInput').files[0];
+            if (!file) { alert('Select a file first.'); return; }
+            const status = document.getElementById('uploadStatus');
+            const folder = document.getElementById('folderInput').value || 'MaskedImages';
+            status.textContent = 'Requesting direct Google Drive resumable session...';
+            try {
+                const fd = new FormData();
+                fd.append('direct_session', '1');
+                fd.append('file_name', file.name);
+                fd.append('folder', folder);
+                fd.append('mime_type', file.type || 'application/octet-stream');
+                const res = await fetch(window.location.href, { method: 'POST', body: fd });
+                const data = await res.json();
+                if (!res.ok || !data.session_url) {
+                    throw new Error(data.error || 'Failed to create resumable session');
+                }
+                status.textContent = 'Uploading directly from browser to Google Drive...';
+                const putRes = await fetch(data.session_url, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+                    body: file,
+                });
+                if (!putRes.ok) {
+                    throw new Error('Direct Drive PUT failed: HTTP ' + putRes.status);
+                }
+                const driveFile = await putRes.json();
+                status.textContent = 'Direct upload complete! Drive ID: ' + (driveFile.id || 'ok');
+            } catch (err) {
+                status.textContent = 'Error: ' + err.message;
             }
         });
         </script>
@@ -536,11 +643,16 @@ if ($drive && $isConnected) {
     <div class="card">
         <div class="row" style="justify-content:space-between;margin-top:0;">
             <h3 style="margin:0;">3. Uploaded Files — Hotlink Protected (Expires in <?= (int) ($expiryMinutes ?? 10) ?> min)</h3>
-            <form method="get" class="row" style="margin:0;">
-                <label style="font-size:13px;">Expiry (min):</label>
-                <input type="number" name="exp" min="1" max="1440" value="<?= (int) ($expiryMinutes ?? 10) ?>" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px;">
-                <button class="btn btn-secondary" type="submit">Apply</button>
-            </form>
+            <div class="row" style="margin:0;">
+                <?php if (!empty($savedImages)): ?>
+                    <a class="btn" href="?zip=all">Download All as ZIP</a>
+                <?php endif; ?>
+                <form method="get" class="row" style="margin:0;">
+                    <label style="font-size:13px;">Expiry (min):</label>
+                    <input type="number" name="exp" min="1" max="1440" value="<?= (int) ($expiryMinutes ?? 10) ?>" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px;">
+                    <button class="btn btn-secondary" type="submit">Apply</button>
+                </form>
+            </div>
         </div>
         <?php if (empty($savedImages)): ?>
             <p style="font-size:13px;color:#6b7280;">No masked files uploaded yet.</p>
@@ -589,7 +701,11 @@ if ($drive && $isConnected) {
                             <iframe id="pdf-<?= htmlspecialchars($pid) ?>" src="<?= htmlspecialchars($maskedUrl) ?>" style="display:none;width:100%;height:420px;border:1px solid #e5e7eb;border-radius:8px;margin-top:8px;"></iframe>
                         </div>
                     <?php elseif (strpos($mime, 'image/') === 0): ?>
+                        <?php $optUrl = $drive->createSignedUrl("{$rawUrl}?opt=1&w=600&fmt=webp&wm=Protected", (string) $pid, $expiryMinutes ?? 10); ?>
                         <img class="preview" src="<?= htmlspecialchars($maskedUrl) ?>" alt="Masked Image">
+                        <div style="margin-top:4px;font-size:12px;">
+                            <a href="<?= htmlspecialchars($optUrl) ?>" target="_blank">Optimized WebP + Watermark (?opt=1)</a>
+                        </div>
                     <?php else: ?>
                         <p style="font-size:13px;color:#4b5563;margin-top:8px;">File ready for download: <a href="<?= htmlspecialchars($dlUrl) ?>">Download</a></p>
                     <?php endif; ?>
@@ -629,6 +745,17 @@ if ($drive && $isConnected) {
                             <button class="btn btn-secondary" type="submit">Trash</button>
                         </form>
                         <?php endif; ?>
+                        <form method="post" class="row" style="margin:0;">
+                            <input type="hidden" name="action" value="share_email">
+                            <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">
+                            <input type="text" name="share_email" placeholder="Share email" style="width:140px;" required>
+                            <select name="share_role" style="padding:5px;border:1px solid #d1d5db;border-radius:6px;font-size:12px;">
+                                <option value="reader">reader</option>
+                                <option value="commenter">commenter</option>
+                                <option value="writer">writer</option>
+                            </select>
+                            <button class="btn btn-secondary" type="submit">Share</button>
+                        </form>
                         <form method="post" style="margin:0;" onsubmit="return confirm('Delete this file from Google Drive?');">
                             <input type="hidden" name="action" value="delete">
                             <input type="hidden" name="file_id" value="<?= htmlspecialchars($fid) ?>">

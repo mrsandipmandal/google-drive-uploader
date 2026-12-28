@@ -443,6 +443,90 @@ class GoogleDriveService:
         self._call_with_retry(_op)
         self.clear_metadata_cache(file_id)
 
+    def share_with_email(
+        self,
+        file_id: str,
+        email: str,
+        role: str = "reader",
+        send_notification_email: bool = False,
+    ) -> Dict[str, Any]:
+        """Grant a specific user email reader, commenter, or writer access to a file."""
+        if role not in {"reader", "commenter", "writer"}:
+            raise ValueError(f"Invalid role {role!r}. Must be one of: reader, commenter, writer.")
+
+        def _op() -> Dict[str, Any]:
+            return self.get_service().permissions().create(
+                fileId=file_id,
+                body={"type": "user", "role": role, "emailAddress": email},
+                sendNotificationEmail=send_notification_email,
+                fields="id, type, role, emailAddress",
+                supportsAllDrives=self.supports_all_drives,
+            ).execute()
+
+        res = self._call_with_retry(_op)
+        self.clear_metadata_cache(file_id)
+        return res
+
+    def list_permissions(self, file_id: str) -> List[Dict[str, Any]]:
+        """List all permissions configured on a Drive file."""
+        def _op() -> List[Dict[str, Any]]:
+            res = self.get_service().permissions().list(
+                fileId=file_id,
+                fields="permissions(id, type, role, emailAddress, displayName)",
+                supportsAllDrives=self.supports_all_drives,
+            ).execute()
+            return res.get("permissions", [])
+
+        return self._call_with_retry(_op)
+
+    def revoke_permission(self, file_id: str, permission_id: str) -> None:
+        """Revoke a specific permission from a Drive file."""
+        def _op() -> None:
+            self.get_service().permissions().delete(
+                fileId=file_id,
+                permissionId=permission_id,
+                supportsAllDrives=self.supports_all_drives,
+            ).execute()
+
+        self._call_with_retry(_op)
+        self.clear_metadata_cache(file_id)
+
+    def create_resumable_upload_session(
+        self,
+        file_name: str,
+        folder_name: str,
+        mime_type: str = "application/octet-stream",
+        origin: Optional[str] = None,
+    ) -> str:
+        """Initiate a Google Drive resumable upload session and return the upload session URI."""
+        folder_id = self.get_or_create_folder_path(folder_name)
+        supports = "true" if self.supports_all_drives else "false"
+        url = f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives={supports}"
+        body = json.dumps({"name": file_name, "parents": [folder_id], "mimeType": mime_type})
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime_type,
+        }
+        if origin:
+            headers["Origin"] = origin
+
+        def _op() -> str:
+            resp, _ = self.get_service()._http.request(
+                url,
+                method="POST",
+                body=body,
+                headers=headers,
+            )
+            status = int(getattr(resp, "status", None) or resp.get("status", 0))
+            if status >= 400:
+                raise RuntimeError(f"Failed to create resumable upload session: HTTP {status}")
+            location = resp.get("location") or resp.get("Location")
+            if not location:
+                raise RuntimeError("Resumable upload session response missing 'location' header.")
+            return location
+
+        return self._call_with_retry(_op)
+
     @staticmethod
     def get_embed_link(file_id: str) -> str:
         return f"https://drive.google.com/uc?export=view&id={file_id}"
@@ -833,8 +917,8 @@ class GoogleDriveService:
         return self.verify_signature(public_id, expires, sig, key, bind_key)
 
     @staticmethod
-    def ensure_web_compatible_video(file_path: str) -> str:
-        """Convert HEVC/MOV/MKV/AVI videos to universal H.264/AAC MP4 (+faststart) if ffmpeg is installed."""
+    def ensure_web_compatible_video(file_path: str, target_format: str = "webm") -> str:
+        """Convert videos to web-compatible WebM (VP8/Opus) or universal MP4 (H.264/AAC +faststart) if ffmpeg is installed."""
         ext = Path(file_path).suffix.lower().lstrip(".")
         video_exts = {"mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv", "3gp", "ts", "mts", "m2ts", "ogv", "mpeg", "mpg"}
         if ext not in video_exts:
@@ -852,15 +936,57 @@ class GoogleDriveService:
         )
         codec = probe.stdout.strip().lower()
         image_codecs = {"mjpeg", "png", "webp", "bmp", "tiff", "gif", "avif"}
-        if not codec or codec in image_codecs or (codec in {"vp8", "vp9", "av1"} and ext == "webm"):
+        fmt = (target_format or "webm").lower().strip()
+        if not codec or codec in image_codecs:
             return file_path
+        if fmt == "mp4":
+            if codec == "h264" and ext == "mp4":
+                return file_path
+            fd, out_path = tempfile.mkstemp(suffix=".mp4", prefix="gdrive_web_")
+            os.close(fd)
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                file_path,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                out_path,
+            ]
+        else:
+            if codec in {"vp8", "vp9", "av1"} and ext == "webm":
+                return file_path
+            fd, out_path = tempfile.mkstemp(suffix=".webm", prefix="gdrive_web_")
+            os.close(fd)
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                file_path,
+                "-c:v",
+                "libvpx",
+                "-b:v",
+                "2M",
+                "-crf",
+                "10",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "4",
+                "-c:a",
+                "libopus",
+                out_path,
+            ]
 
-        fd, out_path = tempfile.mkstemp(suffix=".webm", prefix="gdrive_web_")
-        os.close(fd)
-        res = subprocess.run(
-            [ffmpeg, "-y", "-i", file_path, "-c:v", "libvpx", "-b:v", "2M", "-crf", "10", "-deadline", "realtime", "-cpu-used", "4", "-c:a", "libopus", out_path],
-            capture_output=True,
-        )
+        res = subprocess.run(cmd, capture_output=True)
         if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return out_path
         if os.path.exists(out_path):
@@ -1112,9 +1238,10 @@ class GoogleDriveService:
         width: int = 0,
         quality: int = 85,
         fmt: str = "webp",
+        watermark_text: Optional[str] = None,
         request_headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
-        """Resize/transcode an image via Pillow with ETag and memory/disk caching, else fall back to prepare_serve()."""
+        """Resize/transcode/watermark an image via Pillow with ETag and memory/disk caching, else fall back to prepare_serve()."""
         try:
             from PIL import Image  # type: ignore[import-not-found]
         except ImportError:
@@ -1131,7 +1258,8 @@ class GoogleDriveService:
             pil_format = fmt_norm.upper()
             out_mime = f"image/{fmt_norm}"
 
-            etag_seed = f"{file_id}:{meta.get('md5Checksum', '')}:{width}:{quality}:{fmt_norm}".encode("utf-8")
+            wm_value = watermark_text or ""
+            etag_seed = f"{file_id}:{meta.get('md5Checksum', '')}:{width}:{quality}:{fmt_norm}:{wm_value}".encode("utf-8")
             cache_key = hashlib.md5(etag_seed).hexdigest()
             etag = f'"{cache_key}"'
 
@@ -1172,6 +1300,29 @@ class GoogleDriveService:
                 if width > 0 and getattr(img, "width", 0) > 0:
                     new_height = max(1, int(round(img.height * (width / img.width))))
                     img = img.resize((width, new_height))
+                if wm_value:
+                    try:
+                        from PIL import ImageDraw, ImageFont  # type: ignore[import-not-found]
+                    except ImportError:
+                        ImageDraw = None  # type: ignore[assignment]
+                        ImageFont = None  # type: ignore[assignment]
+                    if ImageDraw is not None and ImageFont is not None:
+                        if getattr(img, "mode", "RGB") == "P":
+                            img = img.convert("RGBA")
+                        draw = ImageDraw.Draw(img)
+                        font = ImageFont.load_default()
+                        if hasattr(draw, "textbbox"):
+                            bbox = draw.textbbox((0, 0), wm_value, font=font)
+                            text_w = bbox[2] - bbox[0]
+                            text_h = bbox[3] - bbox[1]
+                        else:
+                            text_w = len(wm_value) * 6
+                            text_h = 11
+                        margin = max(8, int(min(img.width, img.height) * 0.02))
+                        x = max(0, img.width - text_w - margin)
+                        y = max(0, img.height - text_h - margin)
+                        draw.text((x + 1, y + 1), wm_value, fill=(0, 0, 0), font=font)
+                        draw.text((x, y), wm_value, fill=(255, 255, 255), font=font)
                 if pil_format == "JPEG" and getattr(img, "mode", "RGB") in ("RGBA", "LA", "P"):
                     img = img.convert("RGB")
                 out_buf = io.BytesIO()
@@ -1280,3 +1431,42 @@ class GoogleDriveService:
             ).execute()
 
         self._call_with_retry(_op)
+
+    def check_health(self) -> Dict[str, Any]:
+        """Run non-throwing diagnostics for credentials, Drive connectivity, signing secret, ffmpeg, and Pillow."""
+        errors: List[str] = []
+        credentials_exists = bool(self.credentials_path and os.path.exists(self.credentials_path))
+        if not credentials_exists:
+            auth_mode = "missing"
+        elif self._is_service_account():
+            auth_mode = "service_account"
+        else:
+            auth_mode = "oauth2"
+
+        token_exists = bool(self.token_path and os.path.exists(self.token_path))
+        signing_secret_configured = bool(self.signing_secret)
+        ffmpeg_available = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+        try:
+            from PIL import Image as _pil_image  # type: ignore[import-not-found]
+            pillow_available = _pil_image is not None
+        except ImportError:
+            pillow_available = False
+
+        drive_connected = False
+        try:
+            self.get_service().about().get(fields="user").execute()
+            drive_connected = True
+        except Exception as exc:
+            errors.append(str(exc))
+
+        return {
+            "credentials_exists": credentials_exists,
+            "auth_mode": auth_mode,
+            "token_exists": token_exists,
+            "drive_connected": drive_connected,
+            "signing_secret_configured": signing_secret_configured,
+            "ffmpeg_available": ffmpeg_available,
+            "pillow_available": pillow_available,
+            "errors": errors,
+        }

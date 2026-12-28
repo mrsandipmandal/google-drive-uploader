@@ -58,13 +58,26 @@ const server = http.createServer(async (req, res) => {
       const expMin = Math.max(1, Number.parseInt(url.searchParams.get('exp') ?? '10', 10) || 10);
 
       let quotaHtml = '';
+      let healthHtml = '';
       let searchHtml = '';
+      const showDoctor = url.searchParams.get('doctor') === '1';
       try {
         const quota = await drive.getStorageQuota();
         const usedGb = (quota.usage / (1024 ** 3)).toFixed(2);
         const limitGb = quota.limit > 0 ? `${(quota.limit / (1024 ** 3)).toFixed(2)} GB` : 'Unlimited';
         const freeGb = (quota.freeBytes / (1024 ** 3)).toFixed(2);
         quotaHtml = `<span style="font-size:13px;color:#4b5563">Drive Storage: <strong>${usedGb} GB</strong> / ${limitGb} (Free: <strong>${freeGb} GB</strong>)</span>`;
+        if (showDoctor) {
+          const h = await drive.checkHealth();
+          healthHtml = `<div style="margin-top:10px;padding:10px 12px;border-radius:6px;background:#eff6ff;color:#1e40af;font-size:12px">
+            <strong>Doctor Health Check:</strong>
+            Auth: <code>${esc(h.authMode)}</code> |
+            Drive Connected: <strong>${h.driveConnected ? 'Yes' : 'No'}</strong> |
+            FFmpeg: <strong>${h.ffmpegAvailable ? 'Yes' : 'No'}</strong> |
+            Sharp: <strong>${h.sharpAvailable ? 'Yes' : 'No'}</strong> |
+            Signing Secret: <strong>${h.signingSecretConfigured ? 'Yes' : 'No'}</strong>
+          </div>`;
+        }
 
         if (searchQ) {
           const searchRes = await drive.searchFiles(searchQ, 15);
@@ -130,7 +143,9 @@ const server = http.createServer(async (req, res) => {
               <button class="btn" type="button" style="margin-top:6px" onclick="const f=document.getElementById('pdf-${esc(pid)}');f.style.display=f.style.display==='none'?'block':'none'">Toggle PDF Viewer</button>
               <iframe id="pdf-${esc(pid)}" src="${imgUrl}" style="display:none;width:100%;height:420px;border:1px solid #e5e7eb;border-radius:8px;margin-top:8px"></iframe></div>`;
           } else if (mime.startsWith('image/')) {
-            mediaHtml = `<img class="preview" src="${imgUrl}" alt="Masked Image">`;
+            const optUrl = esc(drive.createSignedUrl(`${rawUrl}?opt=1&w=600&fmt=webp&wm=Protected`, pid, expMin));
+            mediaHtml = `<img class="preview" src="${imgUrl}" alt="Masked Image">
+              <div style="margin-top:4px;font-size:12px"><a href="${optUrl}" target="_blank">Optimized WebP + Watermark (?opt=1)</a></div>`;
           } else {
             mediaHtml = `<p style="font-size:13px;color:#4b5563;margin-top:8px"><a href="${dlUrl}">Download File</a></p>`;
           }
@@ -157,6 +172,17 @@ const server = http.createServer(async (req, res) => {
                 <button class="btn btn-secondary" type="submit">Move</button>
               </form>
               ${trashBtn}
+              <form method="post" action="/action" class="row" style="margin:0">
+                <input type="hidden" name="action" value="share_email">
+                <input type="hidden" name="file_id" value="${esc(fid)}">
+                <input type="text" name="share_email" placeholder="Share email" style="width:140px" required>
+                <select name="share_role" style="padding:5px;border:1px solid #d1d5db;border-radius:6px;font-size:12px">
+                  <option value="reader">reader</option>
+                  <option value="commenter">commenter</option>
+                  <option value="writer">writer</option>
+                </select>
+                <button class="btn btn-secondary" type="submit">Share</button>
+              </form>
               <form method="post" action="/action" style="margin:0" onsubmit="return confirm('Delete permanently from Google Drive?')">
                 <input type="hidden" name="action" value="delete">
                 <input type="hidden" name="file_id" value="${esc(fid)}">
@@ -191,11 +217,15 @@ ${banner}
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
     ${quotaHtml}
-    <form method="post" action="/action" style="margin:0">
-      <input type="hidden" name="action" value="clear_cache">
-      <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
-    </form>
+    <div class="row" style="margin:0">
+      <a class="btn btn-secondary" href="/?doctor=1&exp=${expMin}">Doctor Check</a>
+      <form method="post" action="/action" style="margin:0">
+        <input type="hidden" name="action" value="clear_cache">
+        <button class="btn btn-secondary" type="submit">Clear Metadata Cache</button>
+      </form>
+    </div>
   </div>
+  ${healthHtml}
 </div>
 <div class="card">
   <h3>Upload Image / Video / PDF</h3>
@@ -204,7 +234,12 @@ ${banner}
     <input id="folderInput" type="text" value="MaskedImages" placeholder="Folder (e.g. App/Images)">
     <label style="font-size:13px"><input id="publicInput" type="checkbox"> Make Public</label>
     <label style="font-size:13px"><input id="dedupInput" type="checkbox" checked> MD5 Dedup</label>
+    <select id="videoFormatInput" style="padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:13px">
+      <option value="webm">Video: WebM (VP8)</option>
+      <option value="mp4">Video: MP4 (H.264)</option>
+    </select>
     <button class="btn" onclick="upload()">Upload &amp; Mask (Node.js)</button>
+    <button class="btn btn-secondary" type="button" onclick="directUpload()">Direct Drive Upload (0 Server BW)</button>
   </div>
   <p id="status" style="margin-top:10px;font-size:13px;color:#4b5563"></p>
 </div>
@@ -221,11 +256,14 @@ ${banner}
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-top:0">
     <h3 style="margin:0">Uploaded Files — Hotlink Protected (Expires in ${expMin} min)</h3>
-    <form method="get" class="row" style="margin:0">
-      <label style="font-size:13px">Expiry (min):</label>
-      <input type="number" name="exp" min="1" max="1440" value="${expMin}" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px">
-      <button class="btn btn-secondary" type="submit">Apply</button>
-    </form>
+    <div class="row" style="margin:0">
+      ${Object.keys(items).length ? '<a class="btn" href="/zip">Download All as ZIP</a>' : ''}
+      <form method="get" class="row" style="margin:0">
+        <label style="font-size:13px">Expiry (min):</label>
+        <input type="number" name="exp" min="1" max="1440" value="${expMin}" style="width:70px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px">
+        <button class="btn btn-secondary" type="submit">Apply</button>
+      </form>
+    </div>
   </div>
   ${cards || '<p style="font-size:13px;color:#6b7280">No files uploaded yet.</p>'}
 </div>
@@ -236,11 +274,26 @@ async function upload() {
   const folder = document.getElementById('folderInput').value || 'MaskedImages';
   const pub = document.getElementById('publicInput').checked ? '1' : '0';
   const dedup = document.getElementById('dedupInput').checked ? '1' : '0';
+  const vfmt = document.getElementById('videoFormatInput').value;
   document.getElementById('status').textContent = 'Uploading...';
-  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup, { method: 'POST', body: f });
+  const res = await fetch('/upload?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&public=' + pub + '&dedup=' + dedup + '&vfmt=' + encodeURIComponent(vfmt), { method: 'POST', body: f });
   const data = await res.json();
   if (data.error) { document.getElementById('status').textContent = 'Error: ' + data.error; return; }
   location.href = '/?msg=' + encodeURIComponent('Uploaded via Node.js!');
+}
+async function directUpload() {
+  const f = document.getElementById('fileInput').files[0];
+  if (!f) return alert('Select a file first');
+  const folder = document.getElementById('folderInput').value || 'MaskedImages';
+  document.getElementById('status').textContent = 'Requesting direct Google Drive session...';
+  const res = await fetch('/direct-session?name=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder) + '&mime=' + encodeURIComponent(f.type || 'application/octet-stream'), { method: 'POST' });
+  const data = await res.json();
+  if (data.error || !data.session_url) { document.getElementById('status').textContent = 'Error: ' + (data.error || 'No session URL'); return; }
+  document.getElementById('status').textContent = 'Uploading directly to Google Drive...';
+  const putRes = await fetch(data.session_url, { method: 'PUT', headers: { 'Content-Type': f.type || 'application/octet-stream' }, body: f });
+  if (!putRes.ok) { document.getElementById('status').textContent = 'Error: HTTP ' + putRes.status; return; }
+  const driveFile = await putRes.json();
+  document.getElementById('status').textContent = 'Direct upload complete! Drive ID: ' + (driveFile.id || 'ok');
 }
 </script>
 </body></html>`);
@@ -287,9 +340,29 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
         await drive.serveThumbnail(fid, res, 400);
         return;
       }
+      if (url.searchParams.get('opt') === '1') {
+        const w = Number.parseInt(url.searchParams.get('w') ?? '600', 10) || 600;
+        const q = Number.parseInt(url.searchParams.get('q') ?? '85', 10) || 85;
+        const fmt = ['webp', 'jpeg', 'png'].includes(url.searchParams.get('fmt') ?? '') ? url.searchParams.get('fmt') : 'webp';
+        const wm = url.searchParams.get('wm') || undefined;
+        await drive.serveOptimizedImage(fid, res, { width: w, quality: q, format: fmt, watermarkText: wm, req });
+        return;
+      }
       await drive.serveFile(fid, req, res, {
         download: url.searchParams.get('download') === '1',
       });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/zip') {
+      const items = loadMap();
+      const fids = Object.values(items).map((e) => (typeof e === 'object' ? e.file_id : e)).filter(Boolean);
+      if (!fids.length) {
+        res.writeHead(400);
+        res.end('No files to zip');
+        return;
+      }
+      await drive.serveZip(fids, res, 'gdrive-bundle.zip');
       return;
     }
 
@@ -338,6 +411,11 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
         } else if (action === 'clear_cache') {
           drive.clearMetadataCache();
           redirectHome(res, { msg: 'Metadata cache cleared.' });
+        } else if (action === 'share_email' && fileId && (form.get('share_email') ?? '').trim()) {
+          const email = form.get('share_email').trim();
+          const role = ['reader', 'commenter', 'writer'].includes(form.get('share_role') ?? '') ? form.get('share_role') : 'reader';
+          await drive.shareWithEmail(fileId, email, role);
+          redirectHome(res, { msg: `Shared ${fileId} with ${email} as ${role}.` });
         } else if (action === 'delete' && fileId) {
           let alreadyGone = false;
           try {
@@ -370,11 +448,22 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/direct-session') {
+      const fileName = path.basename(url.searchParams.get('name') ?? 'upload.bin');
+      const folder = (url.searchParams.get('folder') ?? 'MaskedImages').trim() || 'MaskedImages';
+      const mimeType = url.searchParams.get('mime') || 'application/octet-stream';
+      const sessionUrl = await drive.createResumableUploadSession(fileName, folder, mimeType, 'http://127.0.0.1:3030');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ session_url: sessionUrl }));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/upload') {
       const origName = path.basename(url.searchParams.get('name') ?? 'upload.jpg');
       const folder = (url.searchParams.get('folder') ?? 'MaskedImages').trim() || 'MaskedImages';
       const makePublic = url.searchParams.get('public') === '1';
       const dedup = url.searchParams.get('dedup') === '1';
+      const vfmt = url.searchParams.get('vfmt') === 'mp4' ? 'mp4' : 'webm';
       const ext = path.extname(origName) || '.jpg';
       const tmpPath = path.join(os.tmpdir(), `gdrive_node_${Date.now()}${ext}`);
       await pipeline(req, fs.createWriteStream(tmpPath));
@@ -383,10 +472,10 @@ p{font-size:14px;line-height:1.6;color:#94a3b8;margin-bottom:24px}
       let finalName = origName;
       let finalExt = ext;
       try {
-        uploadPath = GoogleDriveService.ensureWebCompatibleVideo(tmpPath);
+        uploadPath = GoogleDriveService.ensureWebCompatibleVideo(tmpPath, vfmt);
         if (uploadPath !== tmpPath) {
-          finalExt = '.webm';
-          finalName = `${path.parse(origName).name}.webm`;
+          finalExt = `.${vfmt}`;
+          finalName = `${path.parse(origName).name}.${vfmt}`;
         }
         const uploaded = await drive.uploadFile(uploadPath, folder, makePublic, finalName, { deduplicate: dedup });
         const pid = String(Math.floor(100000000000000 + Math.random() * 899999999999999));

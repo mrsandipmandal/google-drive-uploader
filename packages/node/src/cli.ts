@@ -9,6 +9,7 @@ Commands:
   search <query>                       Search files with a Drive query
   upload <file> <folder>               Upload a local file to a Drive folder
   sync <localDir> <remoteFolder>       Sync a local directory to Drive [--prune]
+  doctor                               Run diagnostics and check Drive connectivity
 
 Options:
   --credentials <path>   Path to credentials.json (default: $GDRIVE_CREDENTIALS_PATH or ./credentials.json)
@@ -107,6 +108,14 @@ async function main(): Promise<void> {
         pruneVerified: args.prune,
       });
       console.log(JSON.stringify(summary, null, 2));
+      break;
+    }
+    case 'doctor': {
+      const health = await drive.checkHealth();
+      console.log(JSON.stringify(health, null, 2));
+      if (!health.driveConnected || health.errors.length > 0) {
+        process.exit(1);
+      }
       break;
     }
     default: {

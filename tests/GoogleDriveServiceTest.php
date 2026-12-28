@@ -824,7 +824,7 @@ class GoogleDriveServiceTest extends TestCase
             $this->assertCount(2, $history);
 
             // Matching ETag returns empty body (304 Not Modified) without API calls
-            $_SERVER['HTTP_IF_NONE_MATCH'] = '"' . md5("{$fileId}:30:75:webp") . '"';
+            $_SERVER['HTTP_IF_NONE_MATCH'] = '"' . md5("{$fileId}:30:75:webp:") . '"';
             ob_start();
             $service->serveOptimizedImage($fileId, 30, 75, 'webp');
             $notModifiedOut = ob_get_clean();
@@ -902,6 +902,252 @@ class GoogleDriveServiceTest extends TestCase
 
         $this->assertSame(0, $exitCode);
         $this->assertStringContainsString('open-gdrive', implode("\n", $output));
+    }
+
+    public function testCreateResumableUploadSessionSuccessAndError(): void
+    {
+        $history = [];
+        $sessionUri = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc123';
+        $service = $this->getServiceWithMockResponses([
+            // 1. getOrCreateFolderPath('Uploads') -> listFiles
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'files' => [['id' => 'folder_up_1', 'name' => 'Uploads']],
+            ])),
+            // 2. POST resumable session -> 200 with Location
+            new Response(200, ['Location' => $sessionUri]),
+            // 3. POST resumable session -> 403 error
+            new Response(403, [], 'Forbidden'),
+        ], $history);
+
+        $result = $service->createResumableUploadSession('video.mp4', 'Uploads', 'video/mp4', 'https://app.example.com');
+        $this->assertSame($sessionUri, $result);
+
+        $req = $history[1]['request'];
+        $this->assertSame('POST', $req->getMethod());
+        $this->assertStringContainsString('uploadType=resumable', (string) $req->getUri());
+        $this->assertStringContainsString('supportsAllDrives=true', (string) $req->getUri());
+        $this->assertSame('video/mp4', $req->getHeaderLine('X-Upload-Content-Type'));
+        $this->assertSame('https://app.example.com', $req->getHeaderLine('Origin'));
+
+        $body = json_decode((string) $req->getBody(), true);
+        $this->assertSame('video.mp4', $body['name']);
+        $this->assertSame(['folder_up_1'], $body['parents']);
+        $this->assertSame('video/mp4', $body['mimeType']);
+
+        $this->expectException(\Exception::class);
+        $service->createResumableUploadSession('fail.mp4', 'Uploads', 'video/mp4');
+    }
+
+    public function testServeOptimizedImageWithWatermarkAndEtag(): void
+    {
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagewebp')) {
+            $this->markTestSkipped('GD with WebP support is not available.');
+        }
+
+        $im = imagecreatetruecolor(120, 60);
+        ob_start();
+        imagepng($im);
+        $pngBytes = ob_get_clean();
+        imagedestroy($im);
+
+        $fileId = 'img_wm_' . uniqid();
+        $md5 = md5($pngBytes);
+        $watermark = 'CONFIDENTIAL';
+        $customDir = sys_get_temp_dir() . '/gdrive_wm_cache_' . uniqid();
+        $expectedCacheFile = $customDir . '/' . sha1($fileId . '|' . $md5 . '|80|80|webp|' . $watermark) . '.webp';
+
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => $fileId,
+                'name' => 'wm.png',
+                'mimeType' => 'image/png',
+                'size' => (string) strlen($pngBytes),
+                'md5Checksum' => $md5,
+            ])),
+            new Response(200, ['Content-Type' => 'image/png'], $pngBytes),
+        ], $history);
+
+        $service->setImageCacheDir($customDir);
+
+        $prevIfNoneMatch = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
+        try {
+            ob_start();
+            $service->serveOptimizedImage($fileId, 80, 80, 'webp', $watermark);
+            $out = ob_get_clean();
+
+            $this->assertNotEmpty($out);
+            $this->assertFileExists($expectedCacheFile);
+            $this->assertCount(2, $history);
+
+            $_SERVER['HTTP_IF_NONE_MATCH'] = '"' . md5("{$fileId}:80:80:webp:{$watermark}") . '"';
+            ob_start();
+            $service->serveOptimizedImage($fileId, 80, 80, 'webp', $watermark);
+            $notModified = ob_get_clean();
+
+            $this->assertSame('', $notModified);
+            $this->assertCount(2, $history);
+        } finally {
+            if ($prevIfNoneMatch === null) {
+                unset($_SERVER['HTTP_IF_NONE_MATCH']);
+            } else {
+                $_SERVER['HTTP_IF_NONE_MATCH'] = $prevIfNoneMatch;
+            }
+            if (file_exists($expectedCacheFile)) {
+                unlink($expectedCacheFile);
+            }
+            if (is_dir($customDir)) {
+                @rmdir($customDir);
+            }
+        }
+    }
+
+    public function testShareWithEmailListPermissionsAndRevokePermission(): void
+    {
+        $history = [];
+        $service = $this->getServiceWithMockResponses([
+            // 1. shareWithEmail -> permissions.create
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'perm_1',
+                'type' => 'user',
+                'role' => 'writer',
+                'emailAddress' => 'alice@example.com',
+            ])),
+            // 2. listPermissions -> permissions.list
+            new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'permissions' => [
+                    ['id' => 'perm_1', 'type' => 'user', 'role' => 'writer', 'emailAddress' => 'alice@example.com', 'displayName' => 'Alice'],
+                ],
+            ])),
+            // 3. revokePermission -> permissions.delete
+            new Response(204),
+        ], $history);
+
+        $perm = $service->shareWithEmail('file_123', 'alice@example.com', 'writer', true);
+        $this->assertSame('perm_1', $perm->getId());
+        $this->assertSame('writer', $perm->getRole());
+        $createQuery = $history[0]['request']->getUri()->getQuery();
+        $this->assertStringContainsString('supportsAllDrives=true', $createQuery);
+        $this->assertStringContainsString('sendNotificationEmail=true', $createQuery);
+
+        $perms = $service->listPermissions('file_123');
+        $this->assertCount(1, $perms);
+        $this->assertSame('alice@example.com', $perms[0]->getEmailAddress());
+        $listQuery = $history[1]['request']->getUri()->getQuery();
+        $this->assertStringContainsString('supportsAllDrives=true', $listQuery);
+
+        $service->revokePermission('file_123', 'perm_1');
+        $this->assertSame('DELETE', $history[2]['request']->getMethod());
+        $this->assertStringContainsString('supportsAllDrives=true', $history[2]['request']->getUri()->getQuery());
+
+        $this->expectException(\Exception::class);
+        $service->shareWithEmail('file_123', 'bob@example.com', 'owner');
+    }
+
+    public function testCheckHealthConnectedAndDisconnected(): void
+    {
+        $credentials = tempnam(sys_get_temp_dir(), 'gdrive_health_creds');
+        file_put_contents($credentials, json_encode([
+            'installed' => [
+                'client_id' => 'test-client-id',
+                'client_secret' => 'test-client-secret',
+                'redirect_uris' => ['urn:ietf:wg:oauth:2.0:oob'],
+            ],
+        ]));
+        $token = tempnam(sys_get_temp_dir(), 'gdrive_health_token');
+        file_put_contents($token, json_encode([
+            'access_token' => 'ya29.test-access-token',
+            'refresh_token' => '1//test-refresh-token',
+            'expires_in' => 3600,
+            'created' => time(),
+        ]));
+
+        try {
+            $history = [];
+            $connectedService = new GoogleDriveService($credentials, $token, 'my-secret');
+            $connectedService->getClient()->setAccessToken([
+                'access_token' => 'ya29.test-access-token',
+                'expires_in' => 3600,
+                'created' => time(),
+            ]);
+            $mock = new MockHandler([
+                new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                    'storageQuota' => ['limit' => '1000', 'usage' => '100', 'usageInDrive' => '100'],
+                ])),
+            ]);
+            $stack = HandlerStack::create($mock);
+            $stack->push(Middleware::history($history));
+            $connectedService->getClient()->setHttpClient(new GuzzleClient(['handler' => $stack]));
+
+            $healthOk = $connectedService->checkHealth();
+            $this->assertTrue($healthOk['credentials_exists']);
+            $this->assertSame('oauth2', $healthOk['auth_mode']);
+            $this->assertTrue($healthOk['token_exists']);
+            $this->assertTrue($healthOk['drive_connected']);
+            $this->assertTrue($healthOk['signing_secret_configured']);
+            $this->assertIsBool($healthOk['ffmpeg_available']);
+            $this->assertContains($healthOk['image_driver'], ['gd', 'imagick', 'none']);
+            $this->assertSame([], $healthOk['errors']);
+
+            // Disconnected (Drive API returns 500) must not throw
+            $failingHistory = [];
+            $failingService = $this->getServiceWithMockResponses([
+                new Response(500, ['Content-Type' => 'application/json'], json_encode(['error' => ['message' => 'Backend Error']])),
+            ], $failingHistory);
+
+            $healthFail = $failingService->checkHealth();
+            $this->assertFalse($healthFail['drive_connected']);
+            $this->assertNotEmpty($healthFail['errors']);
+        } finally {
+            @unlink($credentials);
+            @unlink($token);
+        }
+    }
+
+    public function testEnsureWebCompatibleVideoMp4AndNonVideoSkip(): void
+    {
+        $txtFile = tempnam(sys_get_temp_dir(), 'gdrive_txt_') . '.txt';
+        file_put_contents($txtFile, 'not a video');
+        try {
+            $this->assertSame($txtFile, GoogleDriveService::ensureWebCompatibleVideo($txtFile, 'mp4'));
+        } finally {
+            @unlink($txtFile);
+        }
+
+        $ffmpeg = trim((string) @shell_exec('command -v ffmpeg'));
+        $ffprobe = trim((string) @shell_exec('command -v ffprobe'));
+        if ($ffmpeg === '' || $ffprobe === '') {
+            $this->markTestSkipped('ffmpeg/ffprobe not available for MP4 transcode test.');
+        }
+
+        $webmInput = sys_get_temp_dir() . '/gdrive_test_src_' . uniqid() . '.webm';
+        $genCmd = $ffmpeg . ' -y -f lavfi -i color=c=blue:s=64x64:d=0.4 -c:v libvpx ' . escapeshellarg($webmInput) . ' 2>/dev/null';
+        @exec($genCmd, $genOut, $genCode);
+        if ($genCode !== 0 || !file_exists($webmInput)) {
+            $this->markTestSkipped('Unable to generate synthetic WebM video with ffmpeg.');
+        }
+
+        $mp4Out = null;
+        try {
+            $mp4Out = GoogleDriveService::ensureWebCompatibleVideo($webmInput, 'mp4');
+            $this->assertNotSame($webmInput, $mp4Out);
+            $this->assertStringEndsWith('.mp4', $mp4Out);
+            $this->assertFileExists($mp4Out);
+
+            $codec = strtolower(trim((string) @shell_exec(
+                $ffprobe . ' -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 '
+                . escapeshellarg($mp4Out) . ' 2>/dev/null'
+            )));
+            $this->assertSame('h264', $codec);
+
+            // Calling again on H.264 .mp4 should skip transcoding and return same path
+            $this->assertSame($mp4Out, GoogleDriveService::ensureWebCompatibleVideo($mp4Out, 'mp4'));
+        } finally {
+            @unlink($webmInput);
+            if ($mp4Out !== null && $mp4Out !== $webmInput && file_exists($mp4Out)) {
+                @unlink($mp4Out);
+            }
+        }
     }
 
     private function getServiceWithMockResponses(array $responses, array &$history): GoogleDriveService

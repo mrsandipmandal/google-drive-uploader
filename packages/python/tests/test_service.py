@@ -719,3 +719,226 @@ def test_cli_help_and_commands(capsys, monkeypatch):
         assert cli.main(["sync", "/tmp/local", "Backups", "--prune"]) == 0
         mock_svc.sync_directory.assert_called_with("/tmp/local", "Backups", prune_verified=True)
         capsys.readouterr()
+
+        mock_svc.check_health.return_value = {
+            "credentials_exists": True,
+            "auth_mode": "oauth2",
+            "token_exists": True,
+            "drive_connected": True,
+            "signing_secret_configured": True,
+            "ffmpeg_available": False,
+            "pillow_available": False,
+            "errors": [],
+        }
+        assert cli.main(["doctor"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["drive_connected"] is True
+
+        mock_svc.check_health.return_value = {
+            "credentials_exists": False,
+            "auth_mode": "missing",
+            "token_exists": False,
+            "drive_connected": False,
+            "signing_secret_configured": False,
+            "ffmpeg_available": False,
+            "pillow_available": False,
+            "errors": ["Auth failed"],
+        }
+        assert cli.main(["doctor"]) == 1
+        capsys.readouterr()
+
+
+def test_create_resumable_upload_session():
+    import pytest
+
+    svc = _make_service()
+    mock_drive = MagicMock()
+    mock_drive._http.request.return_value = (
+        {"status": "200", "location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=xyz"},
+        b"",
+    )
+
+    with patch.object(svc, "get_or_create_folder_path", return_value="folder_123"), patch.object(
+        svc, "get_service", return_value=mock_drive
+    ):
+        session_url = svc.create_resumable_upload_session(
+            "video.mp4",
+            "App/Videos",
+            mime_type="video/mp4",
+            origin="https://app.example.com",
+        )
+        assert session_url == "https://www.googleapis.com/upload/drive/v3/files?upload_id=xyz"
+        call_args = mock_drive._http.request.call_args
+        assert "uploadType=resumable" in call_args.args[0]
+        assert "supportsAllDrives=true" in call_args.args[0]
+        assert call_args.kwargs["method"] == "POST"
+        assert json.loads(call_args.kwargs["body"]) == {
+            "name": "video.mp4",
+            "parents": ["folder_123"],
+            "mimeType": "video/mp4",
+        }
+        assert call_args.kwargs["headers"]["X-Upload-Content-Type"] == "video/mp4"
+        assert call_args.kwargs["headers"]["Origin"] == "https://app.example.com"
+
+        # Status >= 400 raises RuntimeError
+        mock_drive._http.request.return_value = ({"status": "403"}, b"Forbidden")
+        with pytest.raises(RuntimeError):
+            svc.create_resumable_upload_session("video.mp4", "App/Videos")
+
+        # Missing location header raises RuntimeError
+        mock_drive._http.request.return_value = ({"status": "200"}, b"")
+        with pytest.raises(RuntimeError):
+            svc.create_resumable_upload_session("video.mp4", "App/Videos")
+
+
+def test_prepare_optimized_image_watermark_text():
+    import sys
+    import types
+
+    fake_img = MagicMock()
+    fake_img.width = 400
+    fake_img.height = 300
+    fake_img.mode = "RGB"
+    fake_img.__enter__ = lambda self=fake_img: self
+    fake_img.__exit__ = lambda *args: False
+    fake_img.save = lambda buf, **kwargs: buf.write(b"WM_WEBP")
+
+    fake_draw = MagicMock()
+    fake_draw.textbbox.return_value = (0, 0, 80, 12)
+    fake_font = MagicMock()
+
+    fake_pil_image = types.SimpleNamespace(open=lambda buf: fake_img)
+    fake_pil_draw = types.SimpleNamespace(Draw=MagicMock(return_value=fake_draw))
+    fake_pil_font = types.SimpleNamespace(load_default=MagicMock(return_value=fake_font))
+    fake_pil = types.SimpleNamespace(Image=fake_pil_image, ImageDraw=fake_pil_draw, ImageFont=fake_pil_font)
+
+    svc = _make_service()
+    meta = {"id": "img1", "mimeType": "image/jpeg", "md5Checksum": "abc123"}
+
+    with patch.dict(
+        sys.modules,
+        {"PIL": fake_pil, "PIL.Image": fake_pil_image, "PIL.ImageDraw": fake_pil_draw, "PIL.ImageFont": fake_pil_font},
+    ), patch.object(svc, "get_file_metadata", return_value=meta), patch.object(
+        svc, "get_file_stream", return_value=iter([b"ORIG_BYTES"])
+    ):
+        st_no_wm, h_no_wm, _ = svc.prepare_optimized_image("img1", width=0, quality=85, fmt="webp")
+        assert st_no_wm == 200
+        fake_draw.text.assert_not_called()
+
+        st_wm, h_wm, body_wm = svc.prepare_optimized_image(
+            "img1", width=0, quality=85, fmt="webp", watermark_text="© Example"
+        )
+        assert st_wm == 200
+        assert body_wm == b"WM_WEBP"
+        assert h_wm["ETag"] != h_no_wm["ETag"]
+        assert fake_draw.text.call_count == 2
+        shadow_call, text_call = fake_draw.text.call_args_list
+        assert shadow_call.kwargs["fill"] == (0, 0, 0)
+        assert text_call.kwargs["fill"] == (255, 255, 255)
+        assert text_call.args[1] == "© Example"
+
+
+def test_role_based_sharing_and_permissions():
+    import pytest
+
+    svc = _make_service()
+    mock_drive = MagicMock()
+    mock_drive.permissions().create().execute.return_value = {
+        "id": "perm1",
+        "type": "user",
+        "role": "commenter",
+        "emailAddress": "alice@example.com",
+    }
+    mock_drive.permissions().list().execute.return_value = {
+        "permissions": [{"id": "perm1", "type": "user", "role": "commenter", "emailAddress": "alice@example.com"}]
+    }
+
+    with patch.object(svc, "get_service", return_value=mock_drive):
+        with pytest.raises(ValueError):
+            svc.share_with_email("file1", "alice@example.com", role="owner")
+
+        created = svc.share_with_email("file1", "alice@example.com", role="commenter", send_notification_email=True)
+        assert created["id"] == "perm1"
+        mock_drive.permissions().create.assert_called_with(
+            fileId="file1",
+            body={"type": "user", "role": "commenter", "emailAddress": "alice@example.com"},
+            sendNotificationEmail=True,
+            fields="id, type, role, emailAddress",
+            supportsAllDrives=True,
+        )
+
+        perms = svc.list_permissions("file1")
+        assert len(perms) == 1
+        assert perms[0]["emailAddress"] == "alice@example.com"
+
+        svc.revoke_permission("file1", "perm1")
+        mock_drive.permissions().delete.assert_called_with(
+            fileId="file1",
+            permissionId="perm1",
+            supportsAllDrives=True,
+        )
+
+
+def test_check_health():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        creds = Path(tmpdir) / "creds.json"
+        creds.write_text(json.dumps({"installed": {"client_id": "id", "client_secret": "sec"}}), encoding="utf-8")
+        tok = Path(tmpdir) / "token.json"
+        tok.write_text(json.dumps({"token": "t"}), encoding="utf-8")
+
+        svc = GoogleDriveService(str(creds), str(tok), signing_secret="secret")
+        mock_drive = MagicMock()
+        mock_drive.about().get().execute.return_value = {"user": {"emailAddress": "u@example.com"}}
+
+        with patch.object(svc, "get_service", return_value=mock_drive):
+            health = svc.check_health()
+            assert health["credentials_exists"] is True
+            assert health["auth_mode"] == "oauth2"
+            assert health["token_exists"] is True
+            assert health["drive_connected"] is True
+            assert health["signing_secret_configured"] is True
+            assert health["errors"] == []
+
+        with patch.object(svc, "get_service", side_effect=RuntimeError("no auth")):
+            bad_health = svc.check_health()
+            assert bad_health["drive_connected"] is False
+            assert bad_health["errors"] == ["no auth"]
+
+
+def test_ensure_web_compatible_video_mp4_and_non_video_skip():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        txt_file = Path(tmpdir) / "notes.txt"
+        txt_file.write_text("hello", encoding="utf-8")
+        assert GoogleDriveService.ensure_web_compatible_video(str(txt_file), target_format="mp4") == str(txt_file)
+
+        mp4_file = Path(tmpdir) / "clip.mp4"
+        mp4_file.write_bytes(b"FAKE_MP4")
+        mov_file = Path(tmpdir) / "clip.mov"
+        mov_file.write_bytes(b"FAKE_MOV")
+
+        with patch("open_gdrive.service.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+            # Already h264 + .mp4 -> skip
+            with patch("open_gdrive.service.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(stdout="h264\n", returncode=0)
+                assert GoogleDriveService.ensure_web_compatible_video(str(mp4_file), target_format="mp4") == str(mp4_file)
+                assert mock_run.call_count == 1
+
+            # .mov with hevc -> transcode to .mp4 with libx264 + aac + faststart
+            def fake_run(cmd, **kwargs):
+                if cmd[0].endswith("ffprobe"):
+                    return MagicMock(stdout="hevc\n", returncode=0)
+                out_path = cmd[-1]
+                Path(out_path).write_bytes(b"TRANSCODED_MP4")
+                return MagicMock(returncode=0)
+
+            with patch("open_gdrive.service.subprocess.run", side_effect=fake_run) as mock_run:
+                out = GoogleDriveService.ensure_web_compatible_video(str(mov_file), target_format="mp4")
+                assert out.endswith(".mp4")
+                assert out != str(mov_file)
+                assert Path(out).read_bytes() == b"TRANSCODED_MP4"
+                ffmpeg_cmd = mock_run.call_args_list[1].args[0]
+                assert "libx264" in ffmpeg_cmd
+                assert "aac" in ffmpeg_cmd
+                assert "-movflags" in ffmpeg_cmd
+                assert "+faststart" in ffmpeg_cmd
+                Path(out).unlink(missing_ok=True)

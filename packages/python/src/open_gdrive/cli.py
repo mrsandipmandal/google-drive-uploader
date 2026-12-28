@@ -41,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("remote_folder", help="Remote Drive folder path.")
     sync_p.add_argument("--prune", action="store_true", help="Delete local files after MD5-verified upload.")
 
+    subparsers.add_parser("doctor", help="Run diagnostics and health checks.")
+
     return parser
 
 
@@ -77,6 +79,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(json.dumps(result, indent=2))
         return 1 if result.get("failed") else 0
+
+    if args.command == "doctor":
+        result = svc.check_health()
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("drive_connected") and not result.get("errors") else 1
 
     parser.print_help()
     return 1

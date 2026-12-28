@@ -286,6 +286,54 @@ class GoogleDriveService
     }
 
     /**
+     * Initiate a resumable upload session for direct client-to-Drive uploads.
+     *
+     * @param string      $fileName   Target file name in Drive
+     * @param string      $folderName Target folder name or path
+     * @param string      $mimeType   MIME type of the file being uploaded
+     * @param string|null $origin     Optional Origin header for browser CORS
+     * @return string Resumable upload session URI (Location header)
+     * @throws Exception
+     */
+    public function createResumableUploadSession(string $fileName, string $folderName, string $mimeType = 'application/octet-stream', ?string $origin = null): string
+    {
+        $folderId = $this->getOrCreateFolderPath($folderName);
+
+        return $this->callWithRetry(function () use ($fileName, $folderId, $mimeType, $origin) {
+            $http = $this->getService()->getClient()->authorize();
+            $url = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives='
+                . ($this->supportsAllDrives ? 'true' : 'false');
+
+            $headers = [
+                'Content-Type' => 'application/json; charset=UTF-8',
+                'X-Upload-Content-Type' => $mimeType,
+            ];
+            if ($origin !== null && $origin !== '') {
+                $headers['Origin'] = $origin;
+            }
+
+            $response = $http->request('POST', $url, [
+                'headers' => $headers,
+                'body' => json_encode([
+                    'name' => $fileName,
+                    'parents' => [$folderId],
+                    'mimeType' => $mimeType,
+                ]),
+                'http_errors' => false,
+            ]);
+
+            $status = $response->getStatusCode();
+            $location = $response->getHeaderLine('Location');
+
+            if ($status >= 400 || $location === '') {
+                throw new Exception("Failed to create resumable upload session (HTTP {$status}).");
+            }
+
+            return $location;
+        });
+    }
+
+    /**
      * Upload multiple files to a specific folder efficiently.
      * This optimizes by only checking/creating the folder once.
      * 
@@ -752,6 +800,72 @@ class GoogleDriveService
             ]);
         });
         $this->clearMetadataCache($fileId);
+    }
+
+    /**
+     * Share a file or folder with a specific email address and role.
+     *
+     * @param string $fileId                Google Drive file ID
+     * @param string $email                 Recipient email address
+     * @param string $role                  Permission role: 'reader', 'commenter', or 'writer'
+     * @param bool   $sendNotificationEmail Whether to send a notification email
+     * @return Drive\Permission
+     * @throws Exception
+     */
+    public function shareWithEmail(string $fileId, string $email, string $role = 'reader', bool $sendNotificationEmail = false): Drive\Permission
+    {
+        if (!in_array($role, ['reader', 'commenter', 'writer'], true)) {
+            throw new Exception("Invalid role '{$role}'. Allowed roles: reader, commenter, writer.");
+        }
+
+        return $this->callWithRetry(function () use ($fileId, $email, $role, $sendNotificationEmail) {
+            $permission = new Drive\Permission([
+                'type' => 'user',
+                'role' => $role,
+                'emailAddress' => $email,
+            ]);
+
+            return $this->getService()->permissions->create($fileId, $permission, [
+                'supportsAllDrives' => $this->supportsAllDrives,
+                'sendNotificationEmail' => $sendNotificationEmail,
+            ]);
+        });
+    }
+
+    /**
+     * List all permissions on a Google Drive file or folder.
+     *
+     * @param string $fileId Google Drive file ID
+     * @return Drive\Permission[]
+     * @throws Exception
+     */
+    public function listPermissions(string $fileId): array
+    {
+        return $this->callWithRetry(function () use ($fileId) {
+            $result = $this->getService()->permissions->listPermissions($fileId, [
+                'fields' => 'permissions(id, type, role, emailAddress, displayName)',
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
+
+            return $result->getPermissions() ?? [];
+        });
+    }
+
+    /**
+     * Revoke a specific permission from a Google Drive file or folder.
+     *
+     * @param string $fileId       Google Drive file ID
+     * @param string $permissionId Permission ID to delete
+     * @return void
+     * @throws Exception
+     */
+    public function revokePermission(string $fileId, string $permissionId): void
+    {
+        $this->callWithRetry(function () use ($fileId, $permissionId) {
+            $this->getService()->permissions->delete($fileId, $permissionId, [
+                'supportsAllDrives' => $this->supportsAllDrives,
+            ]);
+        });
     }
 
     /**
@@ -1267,15 +1381,16 @@ class GoogleDriveService
      * falling back to serveFile() if GD is unavailable or the file is not an image.
      *
      * @param string $fileId  Google Drive file ID
-     * @param int    $width   Target width in pixels (0 keeps original width)
-     * @param int    $quality Output quality 0-100
-     * @param string $format  Target format: 'webp', 'jpeg', or 'png'
+     * @param int         $width         Target width in pixels (0 keeps original width)
+     * @param int         $quality       Output quality 0-100
+     * @param string      $format        Target format: 'webp', 'jpeg', or 'png'
+     * @param string|null $watermarkText Optional watermark text drawn at bottom-right
      * @return void
      * @throws Exception
      */
-    public function serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp'): void
+    public function serveOptimizedImage(string $fileId, int $width = 0, int $quality = 85, string $format = 'webp', ?string $watermarkText = null): void
     {
-        $etag = '"' . md5("{$fileId}:{$width}:{$quality}:{$format}") . '"';
+        $etag = '"' . md5("{$fileId}:{$width}:{$quality}:{$format}:{$watermarkText}") . '"';
         if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim((string) $_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
             if (!headers_sent()) {
                 http_response_code(304);
@@ -1287,7 +1402,10 @@ class GoogleDriveService
         $meta = $this->getFileMetadata($fileId);
         $mimeType = (string) ($meta->getMimeType() ?: '');
 
-        if (!function_exists('imagecreatefromstring') || strpos($mimeType, 'image/') !== 0) {
+        $hasGd = function_exists('imagecreatefromstring');
+        $hasImagick = class_exists(\Imagick::class);
+
+        if ((!$hasGd && !$hasImagick) || strpos($mimeType, 'image/') !== 0) {
             $this->serveFile($fileId);
             return;
         }
@@ -1306,7 +1424,7 @@ class GoogleDriveService
             'png'  => ['fn' => 'imagepng',  'mime' => 'image/png',  'ext' => 'png'],
         ];
 
-        if (!function_exists($formatFnMap[$normalizedFormat]['fn'])) {
+        if ($hasGd && !function_exists($formatFnMap[$normalizedFormat]['fn'])) {
             $fallback = null;
             foreach ($formatFnMap as $fmt => $info) {
                 if (function_exists($info['fn'])) {
@@ -1332,7 +1450,10 @@ class GoogleDriveService
             @mkdir($cacheDir, 0775, true);
         }
 
-        $cacheKey = sha1($fileId . '|' . ($meta->getMd5Checksum() ?? '') . '|' . $width . '|' . $quality . '|' . $normalizedFormat);
+        $cacheKey = sha1(
+            $fileId . '|' . ($meta->getMd5Checksum() ?? '') . '|' . $width . '|' . $quality . '|' . $normalizedFormat
+            . ($watermarkText !== null && $watermarkText !== '' ? '|' . $watermarkText : '')
+        );
         $cacheFile = $cacheDir . $cacheKey . '.' . $outExt;
 
         if (file_exists($cacheFile) && is_readable($cacheFile)) {
@@ -1348,38 +1469,85 @@ class GoogleDriveService
         }
 
         $raw = $this->getFileStream($fileId)->getContents();
-        $src = @imagecreatefromstring($raw);
-        if ($src === false) {
-            $this->serveFile($fileId);
-            return;
-        }
 
-        $img = $src;
-        $origW = imagesx($src);
-        $origH = imagesy($src);
+        if ($hasGd) {
+            $src = @imagecreatefromstring($raw);
+            if ($src === false) {
+                $this->serveFile($fileId);
+                return;
+            }
 
-        if ($width > 0 && $origW > 0 && $origH > 0 && $origW !== $width) {
-            $newW = $width;
-            $newH = max(1, (int) round($origH * ($width / $origW)));
-            $dst = imagecreatetruecolor($newW, $newH);
-            if ($dst !== false) {
-                imagealphablending($dst, false);
-                imagesavealpha($dst, true);
-                imagecopyresampled($dst, $src, 0, 0, 0, 0, $newW, $newH, $origW, $origH);
-                imagedestroy($src);
-                $img = $dst;
+            $img = $src;
+            $origW = imagesx($src);
+            $origH = imagesy($src);
+
+            if ($width > 0 && $origW > 0 && $origH > 0 && $origW !== $width) {
+                $newW = $width;
+                $newH = max(1, (int) round($origH * ($width / $origW)));
+                $dst = imagecreatetruecolor($newW, $newH);
+                if ($dst !== false) {
+                    imagealphablending($dst, false);
+                    imagesavealpha($dst, true);
+                    imagecopyresampled($dst, $src, 0, 0, 0, 0, $newW, $newH, $origW, $origH);
+                    imagedestroy($src);
+                    $img = $dst;
+                }
+            }
+
+            if ($watermarkText !== null && $watermarkText !== '') {
+                imagealphablending($img, true);
+                $font = 3;
+                $textWidth = imagefontwidth($font) * strlen($watermarkText);
+                $textHeight = imagefontheight($font);
+                $imgW = imagesx($img);
+                $imgH = imagesy($img);
+                $x = max(4, $imgW - $textWidth - 8);
+                $y = max(4, $imgH - $textHeight - 8);
+                $shadow = imagecolorallocatealpha($img, 0, 0, 0, 60);
+                $white = imagecolorallocatealpha($img, 255, 255, 255, 20);
+                if ($shadow !== false) {
+                    imagestring($img, $font, $x + 1, $y + 1, $watermarkText, $shadow);
+                }
+                if ($white !== false) {
+                    imagestring($img, $font, $x, $y, $watermarkText, $white);
+                }
+            }
+
+            if ($normalizedFormat === 'webp') {
+                imagewebp($img, $cacheFile, $quality);
+            } elseif ($normalizedFormat === 'jpeg') {
+                imagejpeg($img, $cacheFile, $quality);
+            } else {
+                imagesavealpha($img, true);
+                $pngCompression = (int) round((100 - $quality) * 9 / 100);
+                imagepng($img, $cacheFile, $pngCompression);
+            }
+            imagedestroy($img);
+        } else {
+            try {
+                $imagick = new \Imagick();
+                $imagick->readImageBlob($raw);
+                if ($width > 0 && $imagick->getImageWidth() !== $width) {
+                    $imagick->thumbnailImage($width, 0);
+                }
+                if ($watermarkText !== null && $watermarkText !== '') {
+                    $draw = new \ImagickDraw();
+                    $draw->setFillColor(new \ImagickPixel('rgba(255,255,255,0.85)'));
+                    $draw->setFontSize(14);
+                    $draw->setGravity(\Imagick::GRAVITY_SOUTHEAST);
+                    $draw->annotation(10, 10, $watermarkText);
+                    $imagick->drawImage($draw);
+                }
+                $imagick->setImageFormat($normalizedFormat);
+                $imagick->setImageCompressionQuality($quality);
+                $imagick->writeImage($cacheFile);
+                $imagick->clear();
+                $imagick->destroy();
+            } catch (\Throwable $e) {
+                $this->serveFile($fileId);
+                return;
             }
         }
-
-        if ($normalizedFormat === 'webp') {
-            imagewebp($img, $cacheFile, $quality);
-        } elseif ($normalizedFormat === 'jpeg') {
-            imagejpeg($img, $cacheFile, $quality);
-        } else {
-            $pngCompression = (int) round((100 - $quality) * 9 / 100);
-            imagepng($img, $cacheFile, $pngCompression);
-        }
-        imagedestroy($img);
 
         if (!file_exists($cacheFile)) {
             $this->serveFile($fileId);
@@ -1507,6 +1675,57 @@ class GoogleDriveService
                 'freeBytes' => $freeBytes,
             ];
         });
+    }
+
+    /**
+     * Run local environment and Google Drive connectivity diagnostics.
+     *
+     * @return array{
+     *     credentials_exists: bool,
+     *     auth_mode: string,
+     *     token_exists: bool,
+     *     drive_connected: bool,
+     *     signing_secret_configured: bool,
+     *     ffmpeg_available: bool,
+     *     image_driver: string,
+     *     errors: string[]
+     * }
+     */
+    public function checkHealth(): array
+    {
+        $errors = [];
+        $credentialsExists = $this->credentialsPath !== '' && file_exists($this->credentialsPath);
+        if (!$credentialsExists) {
+            $errors[] = 'Credentials file does not exist.';
+        }
+
+        $tokenExists = $this->tokenPath !== null && $this->tokenPath !== '' && file_exists($this->tokenPath);
+        $driveConnected = false;
+
+        try {
+            $this->getStorageQuota();
+            $driveConnected = true;
+        } catch (\Throwable $e) {
+            $errors[] = $e->getMessage();
+        }
+
+        $ffmpegAvailable = trim((string) @shell_exec('command -v ffmpeg')) !== ''
+            && trim((string) @shell_exec('command -v ffprobe')) !== '';
+
+        $imageDriver = function_exists('imagecreatefromstring')
+            ? 'gd'
+            : (class_exists(\Imagick::class) ? 'imagick' : 'none');
+
+        return [
+            'credentials_exists' => $credentialsExists,
+            'auth_mode' => $this->isServiceAccount ? 'service_account' : 'oauth2',
+            'token_exists' => $tokenExists,
+            'drive_connected' => $driveConnected,
+            'signing_secret_configured' => $this->signingSecret !== '',
+            'ffmpeg_available' => $ffmpegAvailable,
+            'image_driver' => $imageDriver,
+            'errors' => $errors,
+        ];
     }
 
     /**
@@ -1865,10 +2084,14 @@ class GoogleDriveService
 
     /**
      * Convert non-browser-compatible video codecs (e.g. HEVC/H.265, MOV, MKV, AVI)
-     * to universal H.264/AAC MP4 (+faststart) when ffmpeg/ffprobe are available.
+     * to WebM (VP8/Opus) or universal H.264/AAC MP4 (+faststart) when ffmpeg/ffprobe are available.
      * Returns the converted temp file path (caller should unlink if !== $filePath).
+     *
+     * @param string $filePath     Path to local video file
+     * @param string $targetFormat Target container/codec profile: 'webm' (default) or 'mp4'
+     * @return string
      */
-    public static function ensureWebCompatibleVideo(string $filePath): string
+    public static function ensureWebCompatibleVideo(string $filePath, string $targetFormat = 'webm'): string
     {
         if (!function_exists('exec')) {
             return $filePath;
@@ -1890,21 +2113,33 @@ class GoogleDriveService
             $ffprobe . ' -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 '
             . escapeshellarg($filePath) . ' 2>/dev/null'
         )));
-        $webCodecs = ['vp8', 'vp9', 'av1'];
-        $webContainers = ['webm'];
         $imageCodecs = ['mjpeg', 'png', 'webp', 'bmp', 'tiff', 'gif', 'avif'];
 
         if ($codec === '' || in_array($codec, $imageCodecs, true)) {
             return $filePath;
         }
-        if (in_array($codec, $webCodecs, true) && in_array($ext, $webContainers, true)) {
-            return $filePath;
+
+        $format = strtolower($targetFormat) === 'mp4' ? 'mp4' : 'webm';
+        if ($format === 'mp4') {
+            if ($codec === 'h264' && $ext === 'mp4') {
+                return $filePath;
+            }
+            $outPath = sys_get_temp_dir() . '/gdrive_web_' . uniqid('', true) . '.mp4';
+            $cmd = $ffmpeg . ' -y -i ' . escapeshellarg($filePath)
+                . ' -c:v libx264 -preset fast -crf 23 -c:a aac -movflags +faststart '
+                . escapeshellarg($outPath) . ' 2>/dev/null';
+        } else {
+            $webCodecs = ['vp8', 'vp9', 'av1'];
+            $webContainers = ['webm'];
+            if (in_array($codec, $webCodecs, true) && in_array($ext, $webContainers, true)) {
+                return $filePath;
+            }
+            $outPath = sys_get_temp_dir() . '/gdrive_web_' . uniqid('', true) . '.webm';
+            $cmd = $ffmpeg . ' -y -i ' . escapeshellarg($filePath)
+                . ' -c:v libvpx -b:v 2M -crf 10 -deadline realtime -cpu-used 4 -c:a libopus '
+                . escapeshellarg($outPath) . ' 2>/dev/null';
         }
 
-        $outPath = sys_get_temp_dir() . '/gdrive_web_' . uniqid('', true) . '.webm';
-        $cmd = $ffmpeg . ' -y -i ' . escapeshellarg($filePath)
-            . ' -c:v libvpx -b:v 2M -crf 10 -deadline realtime -cpu-used 4 -c:a libopus '
-            . escapeshellarg($outPath) . ' 2>/dev/null';
         @exec($cmd, $out, $code);
 
         if ($code === 0 && file_exists($outPath) && filesize($outPath) > 0) {

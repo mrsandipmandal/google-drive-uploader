@@ -32,6 +32,17 @@ export interface StorageQuota {
   freeBytes: number;
 }
 
+export interface HealthCheckResult {
+  credentialsExists: boolean;
+  authMode: 'oauth2' | 'service_account' | 'unknown';
+  tokenExists: boolean;
+  driveConnected: boolean;
+  signingSecretConfigured: boolean;
+  ffmpegAvailable: boolean;
+  sharpAvailable: boolean;
+  errors: string[];
+}
+
 const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
 function guessMimeType(filePath: string): string {
@@ -297,6 +308,67 @@ export class GoogleDriveService {
     return this.driveService;
   }
 
+  private async getAccessToken(): Promise<string> {
+    await this.getService();
+    if (this.googleAuth) {
+      const token = await this.googleAuth.getAccessToken();
+      if (token) return token;
+    }
+    if (this.oauth2Client) {
+      const res = await this.oauth2Client.getAccessToken();
+      if (res.token) return res.token;
+      if (this.oauth2Client.credentials?.access_token) {
+        return this.oauth2Client.credentials.access_token;
+      }
+    }
+    throw new Error('Unable to obtain Google Drive access token.');
+  }
+
+  async createResumableUploadSession(
+    fileName: string,
+    folderName: string,
+    mimeType = 'application/octet-stream',
+    origin?: string
+  ): Promise<string> {
+    const folderId = await this.getOrCreateFolderPath(folderName);
+    return this.callWithRetry(async () => {
+      const accessToken = await this.getAccessToken();
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'X-Upload-Content-Type': mimeType,
+      };
+      if (origin) {
+        headers.Origin = origin;
+      }
+
+      const url = `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=${this.supportsAllDrives}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: fileName,
+          parents: [folderId],
+        }),
+      });
+
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        const err = new Error(
+          `Failed to create resumable upload session (${res.status}): ${bodyText || res.statusText}`
+        ) as Error & { code?: number };
+        err.code = res.status;
+        throw err;
+      }
+
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Google Drive did not return a resumable upload Location header.');
+      }
+      return location;
+    });
+  }
+
   private async callWithRetry<T>(fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
@@ -538,6 +610,54 @@ export class GoogleDriveService {
       await drive.permissions.create({
         fileId,
         requestBody: { type: 'anyone', role: 'reader' },
+        supportsAllDrives: this.supportsAllDrives,
+      });
+    });
+    this.clearMetadataCache(fileId);
+  }
+
+  async shareWithEmail(
+    fileId: string,
+    email: string,
+    role: 'reader' | 'commenter' | 'writer' = 'reader',
+    sendNotificationEmail = false
+  ): Promise<drive_v3.Schema$Permission> {
+    const data = await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.permissions.create({
+        fileId,
+        sendNotificationEmail,
+        supportsAllDrives: this.supportsAllDrives,
+        requestBody: {
+          type: 'user',
+          role,
+          emailAddress: email,
+        },
+      });
+      return res.data;
+    });
+    this.clearMetadataCache(fileId);
+    return data;
+  }
+
+  async listPermissions(fileId: string): Promise<drive_v3.Schema$Permission[]> {
+    return this.callWithRetry(async () => {
+      const drive = await this.getService();
+      const res = await drive.permissions.list({
+        fileId,
+        supportsAllDrives: this.supportsAllDrives,
+        fields: 'permissions(id,type,role,emailAddress,displayName)',
+      });
+      return res.data.permissions ?? [];
+    });
+  }
+
+  async revokePermission(fileId: string, permissionId: string): Promise<void> {
+    await this.callWithRetry(async () => {
+      const drive = await this.getService();
+      await drive.permissions.delete({
+        fileId,
+        permissionId,
         supportsAllDrives: this.supportsAllDrives,
       });
     });
@@ -965,7 +1085,7 @@ export class GoogleDriveService {
   async serveOptimizedImage(
     fileId: string,
     res: ServerResponse,
-    options?: { width?: number; quality?: number; format?: 'webp' | 'jpeg' | 'png'; req?: IncomingMessage }
+    options?: { width?: number; quality?: number; format?: 'webp' | 'jpeg' | 'png'; watermarkText?: string; req?: IncomingMessage }
   ): Promise<void> {
     const meta = await this.getFileMetadata(fileId);
     const mimeType = meta.mimeType ?? 'application/octet-stream';
@@ -973,8 +1093,9 @@ export class GoogleDriveService {
     const format = options?.format ?? 'webp';
     const quality = options?.quality ?? 80;
     const width = options?.width;
+    const watermarkText = options?.watermarkText?.trim() ?? '';
 
-    const cacheKeyRaw = `${fileId}:${meta.md5Checksum ?? ''}:w=${width ?? 'orig'}:q=${quality}:f=${isImage ? format : 'raw'}`;
+    const cacheKeyRaw = `${fileId}:${meta.md5Checksum ?? ''}:w=${width ?? 'orig'}:q=${quality}:f=${isImage ? format : 'raw'}:wm=${watermarkText}`;
     const cacheHash = crypto.createHash('sha256').update(cacheKeyRaw).digest('hex').slice(0, 32);
     const deterministicEtag = `"opt-${cacheHash}"`;
     const fallbackEtag = meta.md5Checksum ? `"${meta.md5Checksum}"` : deterministicEtag;
@@ -1041,6 +1162,7 @@ export class GoogleDriveService {
         const sharpMod = (await import(sharpModuleName)) as {
           default?: (input: Buffer) => {
             resize: (width: number) => unknown;
+            composite: (overlays: Array<{ input: Buffer; gravity?: string }>) => unknown;
             webp: (opts: { quality: number }) => unknown;
             jpeg: (opts: { quality: number }) => unknown;
             png: (opts: { quality: number }) => unknown;
@@ -1053,6 +1175,7 @@ export class GoogleDriveService {
           const inputBuf = await streamToBuffer(stream);
           let img = sharpFn(inputBuf) as unknown as {
             resize: (width: number) => typeof img;
+            composite: (overlays: Array<{ input: Buffer; gravity?: string }>) => typeof img;
             webp: (opts: { quality: number }) => typeof img;
             jpeg: (opts: { quality: number }) => typeof img;
             png: (opts: { quality: number }) => typeof img;
@@ -1060,6 +1183,18 @@ export class GoogleDriveService {
           };
           if (width) {
             img = img.resize(width);
+          }
+          if (watermarkText) {
+            const escapedText = watermarkText
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;')
+              .replace(/'/g, '&#39;');
+            const svgWidth = Math.max(240, Math.min(800, watermarkText.length * 16 + 48));
+            const svgHeight = 64;
+            const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgWidth}" height="${svgHeight}"><text x="${svgWidth - 16}" y="${svgHeight - 20}" text-anchor="end" font-family="sans-serif" font-size="24" font-weight="bold" fill="rgba(255,255,255,0.75)" stroke="rgba(0,0,0,0.45)" stroke-width="1">${escapedText}</text></svg>`;
+            img = img.composite([{ input: Buffer.from(svg, 'utf-8'), gravity: 'southeast' }]);
           }
           img = img[format]({ quality });
           const outBuf = await img.toBuffer();
@@ -1439,7 +1574,74 @@ export class GoogleDriveService {
     });
   }
 
-  static ensureWebCompatibleVideo(filePath: string): string {
+  async checkHealth(): Promise<HealthCheckResult> {
+    const errors: string[] = [];
+    const credentialsExists = fs.existsSync(this.credentialsPath);
+    let authMode: HealthCheckResult['authMode'] = 'unknown';
+
+    if (!credentialsExists) {
+      errors.push(`Credentials file not found: ${this.credentialsPath}`);
+    } else if (this.isServiceAccount()) {
+      authMode = 'service_account';
+    } else {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.credentialsPath, 'utf-8')) as {
+          web?: unknown;
+          installed?: unknown;
+        };
+        if (raw.web || raw.installed) {
+          authMode = 'oauth2';
+        } else {
+          errors.push('Invalid credentials.json: missing web or installed OAuth2 client configuration.');
+        }
+      } catch (err) {
+        errors.push(`Failed to parse credentials file: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const tokenExists = Boolean(this.tokenPath && fs.existsSync(this.tokenPath));
+    if (authMode === 'oauth2' && !tokenExists) {
+      errors.push(`Token file not found: ${this.tokenPath ?? '(unset)'}`);
+    }
+
+    let driveConnected = false;
+    try {
+      await this.getStorageQuota();
+      driveConnected = true;
+    } catch (err) {
+      errors.push(`Drive connection failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    let ffmpegAvailable = false;
+    try {
+      execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+      ffmpegAvailable = true;
+    } catch {
+      ffmpegAvailable = false;
+    }
+
+    let sharpAvailable = false;
+    try {
+      const sharpModuleName = 'sharp';
+      await import(sharpModuleName);
+      sharpAvailable = true;
+    } catch {
+      sharpAvailable = false;
+    }
+
+    return {
+      credentialsExists,
+      authMode,
+      tokenExists,
+      driveConnected,
+      signingSecretConfigured: this.signingSecret.length > 0,
+      ffmpegAvailable,
+      sharpAvailable,
+      errors,
+    };
+  }
+
+  static ensureWebCompatibleVideo(filePath: string, targetFormat: 'webm' | 'mp4' = 'webm'): string {
     const ext = path.extname(filePath).toLowerCase().replace(/^\./, '');
     const videoExts = new Set(['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'flv', 'wmv', '3gp', 'ts', 'mts', 'm2ts', 'ogv', 'mpeg', 'mpg']);
     if (!videoExts.has(ext)) {
@@ -1453,19 +1655,38 @@ export class GoogleDriveService {
         { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }
       ).trim().toLowerCase();
       const imageCodecs = new Set(['mjpeg', 'png', 'webp', 'bmp', 'tiff', 'gif', 'avif']);
-      if (!codec || imageCodecs.has(codec) || (['vp8', 'vp9', 'av1'].includes(codec) && ext === 'webm')) {
+      if (!codec || imageCodecs.has(codec)) {
         return filePath;
       }
-      const outPath = path.join(os.tmpdir(), `gdrive_web_${Date.now()}.webm`);
-      execFileSync(
-        'ffmpeg',
-        ['-y', '-i', filePath, '-c:v', 'libvpx', '-b:v', '2M', '-crf', '10', '-deadline', 'realtime', '-cpu-used', '4', '-c:a', 'libopus', outPath],
-        { stdio: 'ignore' }
-      );
-      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
-        return outPath;
+      if (targetFormat === 'mp4') {
+        if (codec === 'h264' && ext === 'mp4') {
+          return filePath;
+        }
+        const outPath = path.join(os.tmpdir(), `gdrive_web_${Date.now()}.mp4`);
+        execFileSync(
+          'ffmpeg',
+          ['-y', '-i', filePath, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-c:a', 'aac', '-movflags', '+faststart', outPath],
+          { stdio: 'ignore' }
+        );
+        if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+          return outPath;
+        }
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+      } else {
+        if (['vp8', 'vp9', 'av1'].includes(codec) && ext === 'webm') {
+          return filePath;
+        }
+        const outPath = path.join(os.tmpdir(), `gdrive_web_${Date.now()}.webm`);
+        execFileSync(
+          'ffmpeg',
+          ['-y', '-i', filePath, '-c:v', 'libvpx', '-b:v', '2M', '-crf', '10', '-deadline', 'realtime', '-cpu-used', '4', '-c:a', 'libopus', outPath],
+          { stdio: 'ignore' }
+        );
+        if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+          return outPath;
+        }
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
       }
-      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
     } catch {
       // ffmpeg/ffprobe unavailable or non-video file
     }

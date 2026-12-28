@@ -932,4 +932,202 @@ describe('GoogleDriveService', () => {
       },
     });
   });
+
+  it('creates a direct client-to-Drive resumable upload session', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    vi.spyOn(svc, 'getOrCreateFolderPath').mockResolvedValue('folder-99');
+    vi.spyOn(svc as unknown as { getAccessToken: () => Promise<string> }, 'getAccessToken').mockResolvedValue('access-tok-123');
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=abc' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const sessionUrl = await svc.createResumableUploadSession(
+        'video.mp4',
+        'uploads/videos',
+        'video/mp4',
+        'https://app.example.com'
+      );
+      expect(sessionUrl).toBe('https://www.googleapis.com/upload/drive/v3/files?upload_id=abc');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer access-tok-123',
+            'Content-Type': 'application/json',
+            'X-Upload-Content-Type': 'video/mp4',
+            Origin: 'https://app.example.com',
+          },
+          body: JSON.stringify({ name: 'video.mp4', parents: ['folder-99'] }),
+        })
+      );
+
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+      });
+      await expect(svc.createResumableUploadSession('video.mp4', 'uploads/videos')).rejects.toThrow(
+        /Location header/
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('includes watermarkText in serveOptimizedImage deterministic ETag and cache key', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    vi.spyOn(svc, 'getFileMetadata').mockResolvedValue({
+      id: 'img-wm-1',
+      name: 'photo.png',
+      mimeType: 'image/png',
+      size: '9',
+    });
+    vi.spyOn(svc, 'getFileStream').mockImplementation(async () => Readable.from([Buffer.from('PNG_BYTES')]));
+
+    const makeRes = () => {
+      const chunks: Buffer[] = [];
+      const res = new Writable({
+        write(chunk, _enc, cb) {
+          chunks.push(Buffer.from(chunk));
+          cb();
+        },
+      }) as unknown as ServerResponse & { writeHead: ReturnType<typeof vi.fn> };
+      res.writeHead = vi.fn();
+      return { res, chunks };
+    };
+
+    const rPlain = makeRes();
+    await svc.serveOptimizedImage('img-wm-1', rPlain.res, { width: 300, format: 'webp', quality: 80 });
+    const plainEtag = (rPlain.res.writeHead.mock.calls[0]?.[1] as Record<string, string>).ETag;
+
+    const rWm1 = makeRes();
+    await svc.serveOptimizedImage('img-wm-1', rWm1.res, {
+      width: 300,
+      format: 'webp',
+      quality: 80,
+      watermarkText: '© Acme',
+    });
+    const wm1Etag = (rWm1.res.writeHead.mock.calls[0]?.[1] as Record<string, string>).ETag;
+
+    const rWm2 = makeRes();
+    await svc.serveOptimizedImage('img-wm-1', rWm2.res, {
+      width: 300,
+      format: 'webp',
+      quality: 80,
+      watermarkText: '© Other',
+    });
+    const wm2Etag = (rWm2.res.writeHead.mock.calls[0]?.[1] as Record<string, string>).ETag;
+
+    expect(plainEtag).toMatch(/^"opt-[a-f0-9]{32}"$/);
+    expect(wm1Etag).toMatch(/^"opt-[a-f0-9]{32}"$/);
+    expect(wm1Etag).not.toBe(plainEtag);
+    expect(wm2Etag).not.toBe(wm1Etag);
+
+    const r304 = makeRes();
+    await svc.serveOptimizedImage('img-wm-1', r304.res, {
+      width: 300,
+      format: 'webp',
+      quality: 80,
+      watermarkText: '© Acme',
+      req: { headers: { 'if-none-match': wm1Etag } } as unknown as IncomingMessage,
+    });
+    expect(r304.res.writeHead).toHaveBeenCalledWith(304, { ETag: wm1Etag });
+  });
+
+  it('supports shareWithEmail, listPermissions, and revokePermission', async () => {
+    const svc = new GoogleDriveService('credentials.json', 'token.json');
+    const permissionsCreate = vi.fn().mockResolvedValue({
+      data: { id: 'perm-1', type: 'user', role: 'writer', emailAddress: 'alice@example.com' },
+    });
+    const permissionsList = vi.fn().mockResolvedValue({
+      data: {
+        permissions: [
+          { id: 'perm-1', type: 'user', role: 'writer', emailAddress: 'alice@example.com' },
+        ],
+      },
+    });
+    const permissionsDelete = vi.fn().mockResolvedValue({});
+
+    vi.spyOn(svc, 'getService').mockResolvedValue({
+      permissions: {
+        create: permissionsCreate,
+        list: permissionsList,
+        delete: permissionsDelete,
+      },
+    } as never);
+
+    const created = await svc.shareWithEmail('file-1', 'alice@example.com', 'writer', true);
+    expect(created.id).toBe('perm-1');
+    expect(permissionsCreate).toHaveBeenCalledWith({
+      fileId: 'file-1',
+      sendNotificationEmail: true,
+      supportsAllDrives: true,
+      requestBody: {
+        type: 'user',
+        role: 'writer',
+        emailAddress: 'alice@example.com',
+      },
+    });
+
+    const perms = await svc.listPermissions('file-1');
+    expect(perms).toHaveLength(1);
+    expect(permissionsList).toHaveBeenCalledWith({
+      fileId: 'file-1',
+      supportsAllDrives: true,
+      fields: 'permissions(id,type,role,emailAddress,displayName)',
+    });
+
+    await svc.revokePermission('file-1', 'perm-1');
+    expect(permissionsDelete).toHaveBeenCalledWith({
+      fileId: 'file-1',
+      permissionId: 'perm-1',
+      supportsAllDrives: true,
+    });
+  });
+
+  it('runs checkHealth diagnostics for oauth2 credentials, token, and Drive connectivity', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdrive-health-'));
+    const credsPath = path.join(tmpDir, 'credentials.json');
+    const tokenPath = path.join(tmpDir, 'token.json');
+    fs.writeFileSync(
+      credsPath,
+      JSON.stringify({ installed: { client_id: 'cid', client_secret: 'csec' } })
+    );
+    fs.writeFileSync(tokenPath, JSON.stringify({ access_token: 'tok', refresh_token: 'ref' }));
+
+    try {
+      const svc = new GoogleDriveService(credsPath, tokenPath, 'secret-123');
+      vi.spyOn(svc, 'getStorageQuota').mockResolvedValue({
+        limit: 1000,
+        usage: 100,
+        usageInDrive: 80,
+        freeBytes: 900,
+      });
+
+      const health = await svc.checkHealth();
+      expect(health.credentialsExists).toBe(true);
+      expect(health.authMode).toBe('oauth2');
+      expect(health.tokenExists).toBe(true);
+      expect(health.driveConnected).toBe(true);
+      expect(health.signingSecretConfigured).toBe(true);
+      expect(typeof health.ffmpegAvailable).toBe('boolean');
+      expect(typeof health.sharpAvailable).toBe('boolean');
+      expect(health.errors).toEqual([]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ensureWebCompatibleVideo skips non-video files and supports mp4 targetFormat', () => {
+    expect(GoogleDriveService.ensureWebCompatibleVideo('/tmp/photo.png', 'mp4')).toBe('/tmp/photo.png');
+    expect(GoogleDriveService.ensureWebCompatibleVideo('/tmp/nonexistent-video.mp4', 'mp4')).toBe(
+      '/tmp/nonexistent-video.mp4'
+    );
+  });
 });

@@ -37,6 +37,7 @@ Commands:
   search <query>                      Search files in Google Drive
   upload <file> <folder>              Upload a local file to a Drive folder
   sync <localDir> <remoteFolder>      Sync a local directory to a Drive folder
+  doctor                              Run diagnostics and output JSON health report
 
 Options:
   --credentials=<path>   Path to Google credentials.json (or GDRIVE_CREDENTIALS_PATH env)
@@ -169,6 +170,11 @@ try {
                 count($stats['failed'])
             ));
             exit(count($stats['failed']) > 0 ? 1 : 0);
+
+        case 'doctor':
+            $health = $drive->checkHealth();
+            fwrite(STDOUT, json_encode($health, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+            exit(0);
 
         default:
             fwrite(STDERR, "Unknown command: {$command}\n");

@@ -63,17 +63,20 @@ Upload images, videos, audio, PDFs, and documents **privately** to Google Drive,
 
 ---
 
-## Live Demo Screenshots
+## Live Demo Screenshots & Full Walkthrough
 
-All three packages include an interactive demo showcasing chunked uploads, masked URLs, video playback with thumbnails, audio players, PDF thumbnail/viewer, search, quota, rename, make public, trash/restore, and delete:
+All three packages include an interactive demo showcasing **Doctor Health Check**, **Quota**, **Chunked & Direct Drive Upload**, **Drive Search**, **Video 206 Streaming**, **WebP + Watermark Optimization**, **Streaming ZIP Download**, **Role-Based Email Share**, and **403 AES-256-GCM Hotlink Protection**:
 
-### PHP Demo (`examples/simple_upload.php`)
+### PHP Demo (`examples/simple_upload.php`) — [Watch MP4](docs/screenshots/php-demo.mp4)
+![PHP Live Demo Walkthrough](docs/screenshots/php-demo.gif)
 ![PHP Google Drive Uploader Demo](docs/screenshots/php-demo.png)
 
-### Node.js Demo (`packages/node/demo_server.mjs`)
+### Node.js Demo (`packages/node/demo_server.mjs`) — [Watch MP4](docs/screenshots/node-demo.mp4)
+![Node.js Live Demo Walkthrough](docs/screenshots/node-demo.gif)
 ![Node.js Google Drive Uploader Demo](docs/screenshots/node-demo.png)
 
-### Python Demo (`packages/python/demo_server.py`)
+### Python Demo (`packages/python/demo_server.py`) — [Watch MP4](docs/screenshots/python-demo.mp4)
+![Python Live Demo Walkthrough](docs/screenshots/python-demo.gif)
 ![Python Google Drive Uploader Demo](docs/screenshots/python-demo.png)
 
 ---
