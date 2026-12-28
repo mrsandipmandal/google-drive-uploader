@@ -74,14 +74,11 @@ pip install Pillow fastapi
 
 ---
 
-## Live Demo & Full Feature Walkthrough
+## Live Demo & Full Feature Walkthrough — [Watch MP4](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.mp4)
 
-![Python Live Demo Walkthrough](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.gif)
-
-[Watch Python Full Demo MP4](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.mp4)
-
-### Python Demo Screenshot
-![Python Google Drive Uploader Demo](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.png)
+| Live Walkthrough (GIF) | UI Screenshot |
+| :---: | :---: |
+| ![Python Live Demo Walkthrough](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.gif) | ![Python Google Drive Uploader Demo](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/python-demo.png) |
 
 ---
 

@@ -74,14 +74,11 @@ npm install sharp
 
 ---
 
-## Live Demo & Full Feature Walkthrough
+## Live Demo & Full Feature Walkthrough — [Watch MP4](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.mp4)
 
-![Node.js Live Demo Walkthrough](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.gif)
-
-[Watch Node.js Full Demo MP4](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.mp4)
-
-### Node.js Demo Screenshot
-![Node.js Google Drive Uploader Demo](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.png)
+| Live Walkthrough (GIF) | UI Screenshot |
+| :---: | :---: |
+| ![Node.js Live Demo Walkthrough](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.gif) | ![Node.js Google Drive Uploader Demo](https://raw.githubusercontent.com/mrsandipmandal/google-drive-uploader/master/docs/screenshots/node-demo.png) |
 
 ---
 
