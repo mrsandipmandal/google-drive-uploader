@@ -1,6 +1,7 @@
 # open-google-drive-uploader (Python)
 
 [![PyPI version](https://img.shields.io/pypi/v/open-google-drive-uploader.svg?style=flat-square)](https://pypi.org/project/open-google-drive-uploader/)
+[![Downloads](https://static.pepy.tech/badge/open-google-drive-uploader)](https://pepy.tech/projects/open-google-drive-uploader)
 [![Python versions](https://img.shields.io/pypi/pyversions/open-google-drive-uploader.svg?style=flat-square)](https://pypi.org/project/open-google-drive-uploader/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](https://github.com/mrsandipmandal/google-drive-uploader/blob/master/LICENSE)
 
