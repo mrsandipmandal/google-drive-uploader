@@ -116,6 +116,9 @@ jobs:
     name: Publish to npm
     needs: publish
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/open-google-drive-uploader
     steps:
       - uses: actions/checkout@v4
         with:
